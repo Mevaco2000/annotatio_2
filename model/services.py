@@ -1026,11 +1026,27 @@ class AppService:
         self._validate_annotation_definition(label, annotation_definition)
         self.repository.update_annotation_definition(annotation_id, annotation_definition)
 
+    def update_annotations(self, updates: list[tuple[int, dict[str, object]]]) -> None:
+        validated_updates: list[tuple[int, dict[str, object]]] = []
+        for annotation_id, annotation_definition in updates:
+            annotation = self.repository.get_annotation(annotation_id)
+            if annotation is None:
+                raise ValueError("Nie znaleziono jednej z przesuwanych annotacji.")
+            if annotation.label_template_id is None:
+                raise ValueError("Jedna z przesuwanych annotacji nie ma powiazanej etykiety.")
+            label = self._find_label_template(annotation.label_template_id)
+            self._validate_annotation_definition(label, annotation_definition)
+            validated_updates.append((annotation_id, annotation_definition))
+        self.repository.update_annotation_definitions(validated_updates)
+
     def toggle_annotation_visibility(self, annotation_id: int) -> None:
         self.repository.toggle_annotation_visibility(annotation_id)
 
     def delete_annotation(self, annotation_id: int) -> None:
         self.repository.delete_annotation(annotation_id)
+
+    def delete_image_annotations(self, image_id: int) -> None:
+        self.repository.delete_image_annotations(image_id)
 
     def delete_image(self, image_id: int) -> None:
         self.repository.delete_image(image_id)

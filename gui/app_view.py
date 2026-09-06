@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
+from copy import deepcopy
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
@@ -59,6 +61,9 @@ class AppView(tk.Tk):
     TITLEBAR_HEIGHT = 42
     TASK_CANVAS_WIDTH = 900
     TASK_CANVAS_HEIGHT = 620
+    TASK_MAX_BITMAP_PIXELS = 16_000_000
+    TASK_MAX_BITMAP_EDGE = 4096
+    SPLASH_DURATION_MS = 1100
 
     def __init__(self) -> None:
         super().__init__()
@@ -78,16 +83,28 @@ class AppView(tk.Tk):
         self._delete_task_callback = None
         self._merge_projects_callback = None
         self._merge_tasks_callback = None
+        self._train_yolo_callback = None
         self._add_annotation_callback = None
         self._update_annotation_callback = None
+        self._update_annotations_callback = None
         self._toggle_annotation_callback = None
         self._delete_annotation_callback = None
+        self._clear_image_annotations_callback = None
         self._delete_image_callback = None
         self._auto_label_callback = None
         self._auto_label_task_callback = None
         self._run_last_model_callback = None
         self._copy_previous_annotation_callback = None
         self._change_image_callback = None
+        self._open_checks_project_callback = None
+        self._open_checks_task_callback = None
+        self._find_duplicates_callback = None
+        self._run_model_loop_callback = None
+        self._open_checked_image_callback = None
+        self._delete_checked_image_callback = None
+        self._delete_duplicate_group_callback = None
+        self._delete_all_duplicates_callback = None
+        self._return_model_loop_results_callback = None
 
         self.selected_project_id: int | None = None
         self.selected_task_id: int | None = None
@@ -110,6 +127,8 @@ class AppView(tk.Tk):
         self._task_image_zoom = 1.0
         self._task_pending_canvas_focus: tuple[float, float, float, float] | None = None
         self._task_pending_zoom_canvas_anchor: tuple[float, float, float, float] | None = None
+        self._task_force_center_on_next_render = False
+        self._task_canvas_resize_after_id: str | None = None
         self._task_zoom_var: tk.StringVar | None = None
         self._task_selected_label_value: str | None = None
         self._task_selected_annotation_id: int | None = None
@@ -134,6 +153,11 @@ class AppView(tk.Tk):
         self._task_is_panning = False
         self._task_dragging_annotation_body = False
         self._task_drag_last_canvas_point: tuple[float, float] | None = None
+        self._task_move_all_enabled = False
+        self._task_move_all_start: tuple[float, float] | None = None
+        self._task_move_all_original_definitions: dict[int, dict[str, object]] = {}
+        self._task_move_all_button: ttk.Button | None = None
+        self._task_annotation_clipboard: tuple[int, str, dict[str, object] | None] | None = None
         self._task_tooltips: list[HoverToolTip] = []
         self._task_label_picker: tk.Toplevel | None = None
         self._task_syncing_tree_selection = False
@@ -150,21 +174,91 @@ class AppView(tk.Tk):
         self._window_drag_offset: tuple[int, int] | None = None
         self._window_restore_geometry: str | None = None
         self._window_is_maximized = False
+        self._startup_splash: tk.Toplevel | None = None
 
+        self.withdraw()
+        self._show_startup_splash()
         self._configure_style()
         self._build_shell()
         self._install_custom_window_chrome()
         self._enforce_launch_window_state()
+        self.after(self.SPLASH_DURATION_MS, self._finish_startup)
+
+    def _show_startup_splash(self) -> None:
+        splash = tk.Toplevel(self)
+        splash.overrideredirect(True)
+        splash.attributes("-topmost", True)
+        splash.configure(bg="#0f172a")
+
+        container = tk.Frame(splash, bg="#0f172a", highlightthickness=1, highlightbackground="#334155")
+        container.pack(fill="both", expand=True)
+
+        tk.Label(
+            container,
+            text="annotat.io",
+            bg="#0f172a",
+            fg="#f8fafc",
+            font=("Segoe UI", 16, "bold"),
+            padx=26,
+            pady=0,
+        ).pack(pady=(20, 6))
+        tk.Label(
+            container,
+            text="Uruchamianie aplikacji...",
+            bg="#0f172a",
+            fg="#94a3b8",
+            font=("Segoe UI", 10),
+            padx=26,
+            pady=0,
+        ).pack(pady=(0, 18))
+
+        splash.update_idletasks()
+        width = max(320, splash.winfo_reqwidth())
+        height = max(130, splash.winfo_reqheight())
+        screen_width = splash.winfo_screenwidth()
+        screen_height = splash.winfo_screenheight()
+        pos_x = max(0, (screen_width - width) // 2)
+        pos_y = max(0, (screen_height - height) // 2)
+        splash.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
+        self._startup_splash = splash
+
+    def _finish_startup(self) -> None:
+        if self._startup_splash is not None and self._startup_splash.winfo_exists():
+            self._startup_splash.destroy()
+        self._startup_splash = None
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        self.attributes("-topmost", True)
 
     def _enforce_launch_window_state(self) -> None:
-        self.attributes("-topmost", False)
+        self.attributes("-topmost", True)
         self._maximize_to_work_area()
         self._update_title_bar_buttons()
 
     def _get_work_area_geometry(self) -> tuple[int, int, int, int]:
         try:
             if self.tk.call("tk", "windowingsystem") == "win32":
-                rect = ctypes.wintypes.RECT()  # type: ignore[attr-defined]
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", ctypes.wintypes.DWORD),
+                        ("rcMonitor", ctypes.wintypes.RECT),
+                        ("rcWork", ctypes.wintypes.RECT),
+                        ("dwFlags", ctypes.wintypes.DWORD),
+                    ]
+
+                monitor_default_to_nearest = 2
+                monitor = ctypes.windll.user32.MonitorFromWindow(int(self.winfo_id()), monitor_default_to_nearest)
+                if monitor:
+                    monitor_info = MONITORINFO()
+                    monitor_info.cbSize = ctypes.sizeof(MONITORINFO)
+                    if ctypes.windll.user32.GetMonitorInfoW(monitor, ctypes.byref(monitor_info)):
+                        rect = monitor_info.rcWork
+                        width = max(1, int(rect.right - rect.left))
+                        height = max(1, int(rect.bottom - rect.top))
+                        return int(rect.left), int(rect.top), width, height
+
+                rect = ctypes.wintypes.RECT()
                 spi_get_work_area = 48
                 if ctypes.windll.user32.SystemParametersInfoW(spi_get_work_area, 0, ctypes.byref(rect), 0):
                     width = max(1, int(rect.right - rect.left))
@@ -474,17 +568,26 @@ class AppView(tk.Tk):
     def set_merge_tasks_callback(self, callback) -> None:
         self._merge_tasks_callback = callback
 
+    def set_train_yolo_callback(self, callback) -> None:
+        self._train_yolo_callback = callback
+
     def set_add_annotation_callback(self, callback) -> None:
         self._add_annotation_callback = callback
 
     def set_update_annotation_callback(self, callback) -> None:
         self._update_annotation_callback = callback
 
+    def set_update_annotations_callback(self, callback) -> None:
+        self._update_annotations_callback = callback
+
     def set_toggle_annotation_callback(self, callback) -> None:
         self._toggle_annotation_callback = callback
 
     def set_delete_annotation_callback(self, callback) -> None:
         self._delete_annotation_callback = callback
+
+    def set_clear_image_annotations_callback(self, callback) -> None:
+        self._clear_image_annotations_callback = callback
 
     def set_delete_image_callback(self, callback) -> None:
         self._delete_image_callback = callback
@@ -503,6 +606,28 @@ class AppView(tk.Tk):
 
     def set_change_image_callback(self, callback) -> None:
         self._change_image_callback = callback
+
+    def set_labels_checks_callbacks(
+        self,
+        open_project,
+        open_task,
+        find_duplicates,
+        run_model_loop,
+        open_image,
+        delete_image,
+        delete_duplicate_group,
+        delete_all_duplicates,
+        return_model_loop_results,
+    ) -> None:
+        self._open_checks_project_callback = open_project
+        self._open_checks_task_callback = open_task
+        self._find_duplicates_callback = find_duplicates
+        self._run_model_loop_callback = run_model_loop
+        self._open_checked_image_callback = open_image
+        self._delete_checked_image_callback = delete_image
+        self._delete_duplicate_group_callback = delete_duplicate_group
+        self._delete_all_duplicates_callback = delete_all_duplicates
+        self._return_model_loop_results_callback = return_model_loop_results
 
     def set_close_callback(self, callback) -> None:
         self._window_close_callback = callback
@@ -541,6 +666,7 @@ class AppView(tk.Tk):
         ttk.Button(toolbar, text="Usun projekt", command=self._delete_project_callback).pack(side="right", padx=(8, 0))
         ttk.Button(toolbar, text="Import Dataset", command=self._import_dataset_callback).pack(side="right", padx=(8, 0))
         ttk.Button(toolbar, text="Export Dataset", command=self._export_project_callback).pack(side="right")
+        ttk.Button(toolbar, text="Trenuj YOLO", command=self._train_yolo_callback).pack(side="right", padx=(8, 0))
 
         canvas = tk.Canvas(frame, highlightthickness=0)
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
@@ -630,6 +756,7 @@ class AppView(tk.Tk):
         ttk.Button(toolbar, text="Create New Task", command=self._create_task_callback).pack(side="right", padx=(8, 0))
         ttk.Button(toolbar, text="Usun task", command=self._delete_task_callback).pack(side="right", padx=(8, 0))
         ttk.Button(toolbar, text="Merge Tasks", command=self._merge_tasks_callback).pack(side="right")
+        ttk.Button(toolbar, text="Trenuj YOLO", command=self._train_yolo_callback).pack(side="right", padx=(8, 0))
 
         canvas = tk.Canvas(frame, highlightthickness=0)
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
@@ -730,7 +857,14 @@ class AppView(tk.Tk):
         toolbar_row = ttk.Frame(toolbar)
         toolbar_row.grid(row=0, column=0, sticky="w")
 
-        back_button = ttk.Button(toolbar_row, text="Powrot", command=lambda: self._open_project(project.id))
+        is_ranked_order = bool(workspace.get("image_order_label"))
+        if is_ranked_order and self._return_model_loop_results_callback is not None:
+            back_command = lambda: self._return_model_loop_results_callback(task.id)
+            back_text = "Powrot do rankingu"
+        else:
+            back_command = lambda: self._open_project(project.id)
+            back_text = "Powrot"
+        back_button = ttk.Button(toolbar_row, text=back_text, command=back_command)
         back_button.pack(side="left")
         delete_image_button = ttk.Button(toolbar_row, text="Usun zdjecie", command=self._delete_image_callback)
         delete_image_button.pack(side="left", padx=(8, 0))
@@ -750,7 +884,11 @@ class AppView(tk.Tk):
             current_annotations = annotations_by_image.get(current_image.id, [])
             counter_text = f"{image_index + 1}/{len(images)}"
 
-        self._task_header_label = ttk.Label(frame, text=f"{project.name} / {task.name}", style="Header.TLabel")
+        order_label = str(workspace.get("image_order_label") or "").strip()
+        header_text = f"{project.name} / {task.name}"
+        if order_label:
+            header_text += f" / {order_label}"
+        self._task_header_label = ttk.Label(frame, text=header_text, style="Header.TLabel")
         self._task_header_label.grid(row=0, column=0, columnspan=2, sticky="w")
         self._task_counter_label = ttk.Label(frame, text=counter_text)
         self._task_counter_label.grid(row=0, column=2, sticky="e")
@@ -759,6 +897,7 @@ class AppView(tk.Tk):
         self._task_current_annotations = current_annotations
         self._task_annotations_by_id = {item.id: item for item in current_annotations}
         self._task_current_image_path = current_image.file_path if current_image else None
+        self._task_force_center_on_next_render = True
         self._task_current_draft_points = []
         supports_keypoint_annotations = any(item.label_type in {"Point", "Skeleton"} for item in label_templates)
         available_annotation_ids = set(self._task_annotations_by_id)
@@ -770,39 +909,42 @@ class AppView(tk.Tk):
         selected_label_value = self._task_selected_label_value if self._task_selected_label_value in label_values else (label_values[0] if label_values else "")
         self.task_label_var = tk.StringVar(value=selected_label_value)
         self._task_status_var = tk.StringVar(value="Wybierz etykiete, aby annotowac obraz.")
-        left_panel = ttk.Frame(frame, padding=(0, 12, 4, 12))
+        left_panel = ttk.Frame(frame, padding=(0, 12, 8, 12))
         left_panel.grid(row=2, column=0, sticky="nsew")
-        left_panel.columnconfigure(0, weight=0)
-        for row_index in range(10):
-            left_panel.rowconfigure(row_index, weight=1)
+        left_panel.columnconfigure(0, weight=1)
         self._bind_task_navigation_keys()
 
         ttk.Label(left_panel, text="Narzędzia annotacji", style="SubHeader.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
         self._task_submit_button = ttk.Button(
             left_panel,
-            text="Add label (N)",
+            text="Add label (Enter/N)",
             command=self._request_task_submit,
         )
-        self._task_submit_button.grid(row=1, column=0, sticky="w", pady=4)
-        clear_draft_button = ttk.Button(left_panel, text="Clear (C)", command=self._clear_task_annotation_draft)
-        clear_draft_button.grid(row=2, column=0, sticky="w", pady=4)
+        self._task_submit_button.grid(row=1, column=0, sticky="ew", pady=4)
+        clear_draft_button = ttk.Button(left_panel, text="Clear labels (C)", command=self._clear_current_image_annotations)
+        clear_draft_button.grid(row=2, column=0, sticky="ew", pady=4)
         copy_previous_button = ttk.Button(left_panel, text="Copy from\nprev (V)", command=self._copy_task_annotation_from_previous_image)
         copy_previous_button.grid(
             row=3,
             column=0,
-            sticky="w",
+            sticky="ew",
             pady=4,
         )
+        self._task_move_all_button = ttk.Button(left_panel, text="Move all labels", command=self._toggle_move_all_labels)
+        self._task_move_all_button.grid(row=4, column=0, sticky="ew", pady=4)
         undo_point_button = ttk.Button(left_panel, text="Undo", command=self._undo_task_annotation_point)
-        undo_point_button.grid(row=4, column=0, sticky="w", pady=4)
+        undo_point_button.grid(row=5, column=0, sticky="ew", pady=4)
         toggle_keypoint_button: ttk.Button | None = None
+        last_tool_row = 5
         if supports_keypoint_annotations:
             toggle_keypoint_button = ttk.Button(
                 left_panel,
                 text="Ukryj/Odkryj keypoint",
                 command=self._toggle_selected_task_keypoint_visibility,
             )
-            toggle_keypoint_button.grid(row=5, column=0, sticky="w", pady=4)
+            toggle_keypoint_button.grid(row=6, column=0, sticky="ew", pady=4)
+            last_tool_row = 6
+        left_panel.rowconfigure(last_tool_row + 1, weight=1)
 
         self._task_image_zoom = 1.15
         self._task_zoom_var = tk.StringVar(value=f"Zoom: {round(self._task_image_zoom * 100):d}%")
@@ -848,12 +990,15 @@ class AppView(tk.Tk):
         self._task_annotation_canvas.bind("<ButtonPress-1>", self._on_task_image_press)
         self._task_annotation_canvas.bind("<B1-Motion>", self._on_task_image_drag)
         self._task_annotation_canvas.bind("<ButtonRelease-1>", self._on_task_image_release)
+        self._task_annotation_canvas.bind("<Return>", self._shortcut_submit_annotation)
+        self._task_annotation_canvas.bind("<KP_Enter>", self._shortcut_submit_annotation)
         self._task_annotation_canvas.bind("<MouseWheel>", self._on_task_annotation_mousewheel)
         self._task_annotation_canvas.bind("<Button-4>", self._on_task_annotation_mousewheel)
         self._task_annotation_canvas.bind("<Button-5>", self._on_task_annotation_mousewheel)
         self._task_annotation_canvas.bind("<ButtonPress-3>", self._on_task_pan_start)
         self._task_annotation_canvas.bind("<B3-Motion>", self._on_task_pan_drag)
         self._task_annotation_canvas.bind("<ButtonRelease-3>", self._on_task_pan_end)
+        self._task_annotation_canvas.bind("<Configure>", self._on_task_canvas_configure)
         self._render_task_annotation_canvas()
 
         if label_values:
@@ -864,7 +1009,7 @@ class AppView(tk.Tk):
         nav_row.columnconfigure(0, weight=1)
         nav_row.columnconfigure(1, weight=0)
         nav_row.columnconfigure(2, weight=1)
-        ttk.Button(nav_row, text="Poprzednie", command=lambda: self._change_image(-1)).grid(row=0, column=0, sticky="w")
+        ttk.Button(nav_row, text="Poprzednie (A)", command=lambda: self._change_image(-1)).grid(row=0, column=0, sticky="w")
 
         zoom_controls = ttk.Frame(nav_row)
         zoom_controls.grid(row=0, column=1, sticky="n", padx=16)
@@ -877,7 +1022,7 @@ class AppView(tk.Tk):
         zoom_reset_button = ttk.Button(zoom_controls, text="Reset", command=self._reset_task_zoom)
         zoom_reset_button.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
 
-        ttk.Button(nav_row, text="Nastepne", command=lambda: self._change_image(1)).grid(row=0, column=2, sticky="e")
+        ttk.Button(nav_row, text="Nastepne (D)", command=lambda: self._change_image(1)).grid(row=0, column=2, sticky="e")
 
         ttk.Label(frame, textvariable=self._task_status_var, justify="left", wraplength=1100).grid(
             row=3,
@@ -935,13 +1080,13 @@ class AppView(tk.Tk):
         delete_button.pack(side="left", padx=(8, 0))
 
         self._task_tooltips = [
-            HoverToolTip(back_button, "Powrot do strony projektu"),
+            HoverToolTip(back_button, "Powrot do wynikow weryfikacji" if is_ranked_order else "Powrot do strony projektu"),
             HoverToolTip(delete_image_button, "Usun aktualnie wyswietlane zdjecie z taska"),
             HoverToolTip(auto_label_button, "Uruchom model dla biezacego zdjecia"),
             HoverToolTip(auto_label_task_button, "Uruchom model dla wszystkich zdjec w tasku"),
             HoverToolTip(run_last_model_button, "Powtorz ostatnia konfiguracje modelu dla biezacego zdjecia"),
-            HoverToolTip(self._task_submit_button, "Add label (N)"),
-            HoverToolTip(clear_draft_button, "Clear (C)"),
+            HoverToolTip(self._task_submit_button, "Add/Save label (Enter/N)"),
+            HoverToolTip(clear_draft_button, "Usun wszystkie etykiety z aktualnego zdjecia (C)"),
             HoverToolTip(copy_previous_button, "Copy from prev (V)"),
             HoverToolTip(undo_point_button, "Undo"),
             HoverToolTip(zoom_out_button, "Pomniejsz widok"),
@@ -984,7 +1129,11 @@ class AppView(tk.Tk):
             counter_text = f"{safe_index + 1}/{len(images)}"
 
         if self._task_header_label is not None and self._task_header_label.winfo_exists():
-            self._task_header_label.configure(text=f"{project.name} / {task.name}")
+            order_label = str(workspace.get("image_order_label") or "").strip()
+            header_text = f"{project.name} / {task.name}"
+            if order_label:
+                header_text += f" / {order_label}"
+            self._task_header_label.configure(text=header_text)
         if self._task_counter_label is not None and self._task_counter_label.winfo_exists():
             self._task_counter_label.configure(text=counter_text)
         if self._task_image_name_label is not None and self._task_image_name_label.winfo_exists():
@@ -1043,7 +1192,11 @@ class AppView(tk.Tk):
             self._render_task_annotation_overlay()
             return
 
-        if viewport_focus is not None:
+        if previous_image_path != self._task_current_image_path:
+            self._task_pending_zoom_canvas_anchor = None
+            self._task_force_center_on_next_render = True
+            self._task_pending_canvas_focus = self._default_task_canvas_focus()
+        elif viewport_focus is not None:
             self._task_pending_canvas_focus = viewport_focus
 
         self._render_task_annotation_canvas()
@@ -1053,10 +1206,334 @@ class AppView(tk.Tk):
         ttk.Label(frame, text="Settings", style="Header.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(frame, text=description, justify="left", wraplength=820).grid(row=1, column=0, sticky="nw", pady=(16, 0))
 
-    def show_labels_checks_page(self, description: str) -> None:
+    def show_labels_checks_page(self, projects: list[ProjectSummary]) -> None:
         frame = self._reset_content()
+        frame.columnconfigure(0, weight=1)
         ttk.Label(frame, text="Weryfikacja annotacji", style="Header.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(frame, text=description, justify="left", wraplength=820).grid(row=1, column=0, sticky="nw", pady=(16, 0))
+        ttk.Label(frame, text="Wybierz projekt, a następnie task do sprawdzenia.").grid(row=1, column=0, sticky="w", pady=(6, 14))
+        for row_index, project in enumerate(projects, start=2):
+            row = ttk.Frame(frame, style="Card.TFrame", padding=12)
+            row.grid(row=row_index, column=0, sticky="ew", pady=4)
+            row.columnconfigure(0, weight=1)
+            ttk.Label(row, text=project.name, style="SubHeader.TLabel").grid(row=0, column=0, sticky="w")
+            ttk.Label(row, text=f"Taski: {project.task_count} | Obrazy: {project.image_count} | Adnotacje: {project.annotation_count}").grid(row=1, column=0, sticky="w", pady=(4, 0))
+            ttk.Button(row, text="Otwórz", command=lambda project_id=project.id: self._open_checks_project_callback(project_id)).grid(row=0, column=1, rowspan=2, padx=(12, 0))
+        if not projects:
+            ttk.Label(frame, text="Brak projektów do weryfikacji.").grid(row=2, column=0, sticky="w")
+
+    def show_labels_checks_project_page(self, project: ProjectDetails, tasks: list[TaskSummary]) -> None:
+        frame = self._reset_content()
+        frame.columnconfigure(0, weight=1)
+        header = ttk.Frame(frame)
+        header.grid(row=0, column=0, sticky="ew")
+        ttk.Button(header, text="Powrót", command=lambda: self._nav_callback("labels-checks")).pack(side="left")
+        ttk.Label(header, text=f"Weryfikacja / {project.name}", style="Header.TLabel").pack(side="left", padx=(12, 0))
+        for row_index, task in enumerate(tasks, start=1):
+            row = ttk.Frame(frame, style="Card.TFrame", padding=12)
+            row.grid(row=row_index, column=0, sticky="ew", pady=4)
+            row.columnconfigure(0, weight=1)
+            ttk.Label(row, text=task.name, style="SubHeader.TLabel").grid(row=0, column=0, sticky="w")
+            ttk.Label(row, text=f"Obrazy: {task.image_count} | Adnotacje: {task.annotation_count}").grid(row=1, column=0, sticky="w", pady=(4, 0))
+            ttk.Button(row, text="Sprawdź", command=lambda task_id=task.id: self._open_checks_task_callback(task_id)).grid(row=0, column=1, rowspan=2, padx=(12, 0))
+        if not tasks:
+            ttk.Label(frame, text="Projekt nie zawiera tasków.").grid(row=1, column=0, sticky="w", pady=(16, 0))
+
+    def show_labels_checks_task_page(self, workspace: dict) -> None:
+        frame = self._reset_content()
+        frame.columnconfigure(0, weight=1)
+        task = workspace["task"]
+        project = workspace["project"]
+        header = ttk.Frame(frame)
+        header.grid(row=0, column=0, sticky="ew")
+        ttk.Button(header, text="Powrót", command=lambda: self._open_checks_project_callback(project.id)).pack(side="left")
+        ttk.Label(header, text=f"Weryfikacja / {project.name} / {task.name}", style="Header.TLabel").pack(side="left", padx=(12, 0))
+        actions = ttk.Frame(frame)
+        actions.grid(row=1, column=0, sticky="w", pady=(18, 0))
+        duplicate_threshold_var = tk.DoubleVar(value=0.98)
+        ttk.Label(actions, text="Próg CLIP").pack(side="left")
+        ttk.Spinbox(actions, from_=0.5, to=1.0, increment=0.01, textvariable=duplicate_threshold_var, width=7).pack(side="left", padx=(6, 8))
+        ttk.Button(
+            actions,
+            text="Wyszukaj duplikaty",
+            command=lambda: self._request_duplicate_search(task.id, duplicate_threshold_var),
+        ).pack(side="left")
+        ttk.Button(actions, text="Model in the loop", command=lambda: self._run_model_loop_callback(task.id)).pack(side="left", padx=(10, 0))
+        ttk.Label(
+            frame,
+            text=f"Obrazy: {len(workspace['images'])} | Adnotacje: {sum(len(items) for items in workspace['annotations'].values())}",
+        ).grid(row=2, column=0, sticky="w", pady=(14, 0))
+
+    def _request_duplicate_search(self, task_id: int, threshold_var: tk.DoubleVar) -> None:
+        try:
+            threshold = float(threshold_var.get())
+        except (tk.TclError, ValueError):
+            if self._task_status_var is not None:
+                self._task_status_var.set("Próg CLIP musi być liczbą z zakresu 0-1.")
+            return
+        self._find_duplicates_callback(task_id, threshold)
+
+    def show_duplicate_results(
+        self,
+        workspace: dict,
+        groups: list[list[dict[str, object]]],
+        similarity_threshold: float,
+    ) -> None:
+        self.show_labels_checks_task_page(workspace)
+        frame = self.content.winfo_children()[0]
+        page_size = 12
+        group_pages: list[list[tuple[int, list[dict[str, object]], int]]] = []
+        current_page: list[tuple[int, list[dict[str, object]], int]] = []
+        current_page_image_count = 0
+        for group_index, group in enumerate(groups, start=1):
+            group_offset = 0
+            while group_offset < len(group):
+                remaining_capacity = page_size - current_page_image_count
+                group_chunk = group[group_offset : group_offset + remaining_capacity]
+                current_page.append((group_index, group_chunk, len(group)))
+                current_page_image_count += len(group_chunk)
+                group_offset += len(group_chunk)
+                if current_page_image_count >= page_size:
+                    group_pages.append(current_page)
+                    current_page = []
+                    current_page_image_count = 0
+        if current_page or not group_pages:
+            group_pages.append(current_page)
+
+        page_count = len(group_pages)
+        current_page_index = 0
+        result_bar = ttk.Frame(frame)
+        result_bar.grid(row=3, column=0, sticky="ew", pady=(20, 8))
+        result_bar.columnconfigure(0, weight=1)
+        ttk.Label(result_bar, text=f"Grupy podobnych obrazów: {len(groups)}", style="SubHeader.TLabel").grid(
+            row=0,
+            column=0,
+            sticky="w",
+        )
+        ttk.Button(
+            result_bar,
+            text="Usuń duplikaty ze wszystkich grup",
+            command=lambda: self._delete_all_duplicates_callback(
+                workspace["task"].id,
+                groups,
+                similarity_threshold,
+            ),
+            state="normal" if groups else "disabled",
+        ).grid(row=0, column=1, padx=(12, 0))
+        page_var = tk.StringVar()
+        previous_button = ttk.Button(result_bar, text="Poprzednia")
+        previous_button.grid(row=0, column=2, padx=(12, 6))
+        ttk.Label(result_bar, textvariable=page_var).grid(row=0, column=3)
+        next_button = ttk.Button(result_bar, text="Nastepna")
+        next_button.grid(row=0, column=4, padx=(6, 0))
+        render_progress_var = tk.StringVar(value="")
+        render_progress = ttk.Progressbar(result_bar, mode="determinate", maximum=page_size, value=0)
+        render_progress.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        render_progress_label = ttk.Label(result_bar, textvariable=render_progress_var)
+        render_progress_label.grid(row=2, column=0, columnspan=5, sticky="w", pady=(3, 0))
+        render_progress.grid_remove()
+        render_progress_label.grid_remove()
+        gallery_wrap = ttk.Frame(frame)
+        gallery_wrap.grid(row=4, column=0, sticky="nsew")
+        gallery_wrap.columnconfigure(0, weight=1)
+        gallery_wrap.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(gallery_wrap, highlightthickness=0, background=self.cget("background"))
+        scrollbar = ttk.Scrollbar(gallery_wrap, orient="vertical", command=canvas.yview)
+        gallery = ttk.Frame(canvas)
+        gallery.columnconfigure(0, weight=1)
+        gallery_window = canvas.create_window((0, 0), window=gallery, anchor="nw")
+        gallery.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(gallery_window, width=event.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        render_generation = 0
+
+        def render_page(page_index: int) -> None:
+            nonlocal current_page_index, render_generation
+            render_generation += 1
+            active_generation = render_generation
+            current_page_index = max(0, min(page_index, page_count - 1))
+            self._release_widget_images(gallery)
+            for child in gallery.winfo_children():
+                child.destroy()
+
+            cards_to_render: list[tuple[ttk.LabelFrame, int, int, dict[str, object]]] = []
+            for row_index, (group_index, group, group_size) in enumerate(group_pages[current_page_index]):
+                group_frame = ttk.LabelFrame(gallery, text=f"Grupa {group_index} | {group_size} obrazów", padding=10)
+                group_frame.grid(row=row_index, column=0, sticky="ew", pady=(0, 10))
+                ttk.Button(
+                    group_frame,
+                    text="Usuń duplikaty z grupy",
+                    command=lambda selected_group_index=group_index - 1: self._delete_duplicate_group_callback(
+                        workspace["task"].id,
+                        groups,
+                        selected_group_index,
+                        similarity_threshold,
+                    ),
+                ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+                for item_index, item in enumerate(group):
+                    card_row, card_column = divmod(item_index, 4)
+                    cards_to_render.append((group_frame, card_row + 1, card_column, item))
+
+            page_var.set(f"Strona {current_page_index + 1} / {page_count}")
+            previous_button.state(["disabled"] if current_page_index == 0 else ["!disabled"])
+            next_button.state(["disabled"] if current_page_index >= page_count - 1 else ["!disabled"])
+            canvas.yview_moveto(0.0)
+
+            if not cards_to_render:
+                render_progress.grid_remove()
+                render_progress_label.grid_remove()
+                ttk.Label(
+                    gallery,
+                    text="Nie znaleziono podobnych obrazów dla wybranego progu CLIP.",
+                ).grid(row=0, column=0, sticky="w", pady=8)
+                return
+
+            render_progress.configure(maximum=len(cards_to_render), value=0)
+            render_progress_var.set(f"Przygotowywanie podglądów: 0 / {len(cards_to_render)}")
+            render_progress.grid()
+            render_progress_label.grid()
+
+            def render_next_card(card_index: int) -> None:
+                if active_generation != render_generation or not gallery.winfo_exists():
+                    return
+                if card_index >= len(cards_to_render):
+                    render_progress.grid_remove()
+                    render_progress_label.grid_remove()
+                    canvas.configure(scrollregion=canvas.bbox("all"))
+                    return
+
+                group_frame, card_row, card_column, item = cards_to_render[card_index]
+                preview_card = ttk.Frame(group_frame, style="Card.TFrame", padding=8, width=220, height=205)
+                preview_card.grid(row=card_row, column=card_column, sticky="nw", padx=(0, 10), pady=(0, 10))
+                preview_card.grid_propagate(False)
+                preview_card.columnconfigure(0, weight=1)
+                preview = ttk.Frame(preview_card, style="Preview.TFrame", width=204, height=132)
+                preview.grid(row=0, column=0, sticky="w")
+                preview.grid_propagate(False)
+                self._render_preview(preview, str(item["path"]), (196, 124), "Brak podglądu")
+                ttk.Label(
+                    preview_card,
+                    text=Path(str(item["path"])).name,
+                    anchor="w",
+                    wraplength=196,
+                ).grid(row=1, column=0, sticky="ew", pady=(7, 2))
+                footer = ttk.Frame(preview_card, style="Card.TFrame")
+                footer.grid(row=2, column=0, sticky="ew")
+                ttk.Label(
+                    footer,
+                    text=f"CLIP {float(item['similarity']):.4f}",
+                    style="CardBody.TLabel",
+                ).pack(side="left")
+                ttk.Button(
+                    footer,
+                    text="Otwórz",
+                    command=lambda image_id=int(item["image_id"]): self._open_checked_image_callback(
+                        workspace["task"].id,
+                        image_id,
+                    ),
+                ).pack(side="right")
+                ttk.Button(
+                    footer,
+                    text="Usuń",
+                    command=lambda image_id=int(item["image_id"]), image_path=str(item["path"]): self._delete_checked_image_callback(
+                        workspace["task"].id,
+                        image_id,
+                        image_path,
+                        similarity_threshold,
+                    ),
+                ).pack(side="right", padx=(0, 6))
+                completed = card_index + 1
+                render_progress.configure(value=completed)
+                render_progress_var.set(f"Przygotowywanie podglądów: {completed} / {len(cards_to_render)}")
+                self.after(1, lambda: render_next_card(completed))
+
+            self.after_idle(lambda: render_next_card(0))
+
+        previous_button.configure(command=lambda: render_page(current_page_index - 1))
+        next_button.configure(command=lambda: render_page(current_page_index + 1))
+        render_page(0)
+
+        frame.rowconfigure(4, weight=1)
+        self._bind_mousewheel_scrolling(canvas, gallery)
+
+    def show_model_loop_results(
+        self,
+        workspace: dict,
+        results: list[dict[str, object]],
+        initial_page: int = 0,
+    ) -> None:
+        self.show_labels_checks_task_page(workspace)
+        frame = self.content.winfo_children()[0]
+        mean_error = float(results[0]["mean_error"]) if results else 0.0
+        ranked_image_ids = [int(item["image_id"]) for item in results]
+
+        ranking_bar = ttk.Frame(frame)
+        ranking_bar.grid(row=3, column=0, sticky="ew", pady=(20, 8))
+        ranking_bar.columnconfigure(0, weight=1)
+        ttk.Label(
+            ranking_bar,
+            text=f"Ranking błędu predykcji | średni błąd: {mean_error:.4f}",
+            style="SubHeader.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+
+        gallery_wrap = ttk.Frame(frame)
+        gallery_wrap.grid(row=4, column=0, sticky="nsew")
+        gallery_wrap.columnconfigure(0, weight=1)
+        gallery_wrap.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(gallery_wrap, highlightthickness=0, background=self.cget("background"))
+        scrollbar = ttk.Scrollbar(gallery_wrap, orient="vertical", command=canvas.yview)
+        gallery = ttk.Frame(canvas)
+        gallery.columnconfigure(0, weight=1)
+        gallery_window = canvas.create_window((0, 0), window=gallery, anchor="nw")
+        gallery.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(gallery_window, width=event.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+
+        frame.rowconfigure(4, weight=1)
+        self._bind_mousewheel_scrolling(canvas, gallery)
+        if not results:
+            ttk.Label(gallery, text="Brak wyników rankingu do wyświetlenia.").grid(row=0, column=0, sticky="w", pady=8)
+            return
+
+        for row_index, item in enumerate(results):
+            rank = row_index + 1
+            stage_two_text = "odrzucony" if item.get("excluded_from_stage_two") else "użyty"
+            result_row = ttk.Frame(gallery, style="Card.TFrame", padding=10)
+            result_row.grid(row=row_index, column=0, sticky="ew", pady=(0, 8))
+            result_row.columnconfigure(1, weight=1)
+
+            preview = ttk.Frame(result_row, style="Preview.TFrame", width=170, height=106)
+            preview.grid(row=0, column=0, rowspan=3, sticky="w", padx=(0, 14))
+            preview.grid_propagate(False)
+            annotations = workspace["annotations"].get(int(item["image_id"]), [])
+            self._render_annotated_preview(preview, str(item["path"]), (162, 98), "Brak podglądu", annotations)
+            ttk.Label(result_row, text=f"#{rank}  {Path(str(item['path'])).name}", style="CardTitle.TLabel").grid(row=0, column=1, sticky="w")
+            ttk.Label(
+                result_row,
+                text=f"Błąd: {float(item['error']):.4f} | względem średniej: {float(item['relative_error']):.2f}x",
+                style="CardBody.TLabel",
+            ).grid(row=1, column=1, sticky="w", pady=(5, 0))
+            ttk.Label(
+                result_row,
+                text=(
+                    f"Etap 2: {stage_two_text} | etykiety: {len(annotations)} | "
+                    f"referencje: {int(item.get('ground_truth_count', 0))} | predykcje: {int(item.get('prediction_count', 0))}"
+                ),
+                style="CardMuted.TLabel",
+            ).grid(row=2, column=1, sticky="w", pady=(4, 0))
+            ttk.Button(
+                result_row,
+                text="Edytuj etykiety",
+                command=lambda image_id=int(item["image_id"]), order=ranked_image_ids: self._open_checked_image_callback(
+                    workspace["task"].id,
+                    image_id,
+                    order,
+                    0,
+                ),
+            ).grid(row=0, column=2, rowspan=3, sticky="e", padx=(14, 0))
 
     def show_info_page(self, description: str) -> None:
         frame = self._reset_content()
@@ -1146,7 +1623,15 @@ class AppView(tk.Tk):
         annotation_definition = self._build_task_annotation_definition()
         if self._task_editing_annotation_id is not None:
             if self._update_annotation_callback is not None and annotation_definition is not None:
-                self._update_annotation_callback(self._task_editing_annotation_id, annotation_definition)
+                annotation_id = self._task_editing_annotation_id
+                self._task_editing_annotation_id = None
+                self._task_selected_annotation_id = None
+                self._task_selected_draft_point_index = None
+                self._task_dragging_draft_point = False
+                self._task_dragging_annotation_body = False
+                self._task_drag_last_canvas_point = None
+                self._refresh_task_submit_button()
+                self._update_annotation_callback(annotation_id, annotation_definition)
             return
         combo_value = self.task_label_var.get() if hasattr(self, "task_label_var") else ""
         self._submit_annotation(combo_value, "", annotation_definition)
@@ -1160,7 +1645,7 @@ class AppView(tk.Tk):
     def _refresh_task_submit_button(self) -> None:
         if self._task_submit_button is None:
             return
-        button_text = "Save label (N)" if self._task_editing_annotation_id is not None else "Add label (N)"
+        button_text = "Save label (Enter/N)" if self._task_editing_annotation_id is not None else "Add label (Enter/N)"
         self._task_submit_button.configure(text=button_text)
 
     def _request_task_submit(self) -> None:
@@ -1184,6 +1669,7 @@ class AppView(tk.Tk):
         popup = tk.Toplevel(self)
         popup.title("Wybierz etykiete")
         popup.transient(self)
+        popup.attributes("-topmost", True)
         popup.resizable(False, False)
         popup.columnconfigure(0, weight=1)
         popup.rowconfigure(0, weight=1)
@@ -1413,7 +1899,7 @@ class AppView(tk.Tk):
         else:
             current_left = float(canvas.canvasx(0.0))
             target_left = current_left + delta_x
-            x_fraction = (target_left - region_left) / max(1.0, region_width - viewport_width)
+            x_fraction = (target_left - region_left) / region_width
             canvas.xview_moveto(min(1.0, max(0.0, x_fraction)))
 
         if region_height <= viewport_height:
@@ -1421,7 +1907,7 @@ class AppView(tk.Tk):
         else:
             current_top = float(canvas.canvasy(0.0))
             target_top = current_top + delta_y
-            y_fraction = (target_top - region_top) / max(1.0, region_height - viewport_height)
+            y_fraction = (target_top - region_top) / region_height
             canvas.yview_moveto(min(1.0, max(0.0, y_fraction)))
 
         # Second pass: correct residual drift caused by image-size rounding during zoom.
@@ -1436,13 +1922,13 @@ class AppView(tk.Tk):
             if region_width > viewport_width:
                 current_left = float(canvas.canvasx(0.0))
                 target_left = current_left + error_x
-                x_fraction = (target_left - region_left) / max(1.0, region_width - viewport_width)
+                x_fraction = (target_left - region_left) / region_width
                 canvas.xview_moveto(min(1.0, max(0.0, x_fraction)))
 
             if region_height > viewport_height:
                 current_top = float(canvas.canvasy(0.0))
                 target_top = current_top + error_y
-                y_fraction = (target_top - region_top) / max(1.0, region_height - viewport_height)
+                y_fraction = (target_top - region_top) / region_height
                 canvas.yview_moveto(min(1.0, max(0.0, y_fraction)))
 
     def _change_task_zoom(self, delta: float, focus: tuple[float, float, float, float] | None = None) -> None:
@@ -1503,9 +1989,9 @@ class AppView(tk.Tk):
             anchor_canvas_y = float(self._task_annotation_canvas.canvasy(pointer_y))
             image_width = max(1.0, float(x1 - x0))
             image_height = max(1.0, float(y1 - y0))
-            local_x = (anchor_canvas_x - float(x0)) / image_width
-            local_y = (anchor_canvas_y - float(y0)) / image_height
-            self._task_pending_zoom_canvas_anchor = (local_x, local_y, anchor_canvas_x, anchor_canvas_y)
+            local_x = min(1.0, max(0.0, (anchor_canvas_x - float(x0)) / image_width))
+            local_y = min(1.0, max(0.0, (anchor_canvas_y - float(y0)) / image_height))
+            self._task_pending_zoom_canvas_anchor = (local_x, local_y, pointer_x, pointer_y)
 
         self._change_task_zoom(0.1 if delta > 0 else -0.1)
         return "break"
@@ -1513,16 +1999,42 @@ class AppView(tk.Tk):
     def _on_task_image_press(self, event: tk.Event) -> None:
         if self._task_is_panning:
             return
+        if self._task_annotation_canvas is not None:
+            self._task_annotation_canvas.focus_set()
 
         label_id = self._resolve_task_label_id(self.task_label_var.get() if hasattr(self, "task_label_var") else "")
         label_template = self._task_label_templates_by_id.get(label_id)
         canvas_x, canvas_y = self._get_task_canvas_event_coords(event)
 
+        if self._task_move_all_enabled:
+            point = self._to_task_normalized_point(canvas_x, canvas_y)
+            if point is None:
+                return
+            self._task_move_all_start = (float(point["x"]), float(point["y"]))
+            self._task_move_all_original_definitions = {
+                annotation.id: deepcopy(annotation.annotation_definition)
+                for annotation in self._task_current_annotations
+                if annotation.annotation_definition is not None
+            }
+            return
+
+        if self._task_editing_annotation_id is not None:
+            draft_definition = self._build_task_annotation_definition()
+            if draft_definition is not None and not self._is_canvas_point_on_annotation(
+                canvas_x,
+                canvas_y,
+                draft_definition,
+                str(draft_definition.get("type", "")),
+            ):
+                self._handle_task_annotation_submit()
+                return
+
         hit_annotation_id = self._find_annotation_at_canvas_point(canvas_x, canvas_y)
         if hit_annotation_id is not None:
             self._select_annotation_by_id(hit_annotation_id)
             self._start_annotation_edit(hit_annotation_id)
-            point_index = self._find_task_draft_point_index(canvas_x, canvas_y)
+            move_whole_bbox = self._is_point_in_bbox_center_area(canvas_x, canvas_y)
+            point_index = None if move_whole_bbox else self._find_task_draft_point_index(canvas_x, canvas_y)
             if point_index is not None:
                 self._task_selected_draft_point_index = point_index
                 self._task_dragging_draft_point = False
@@ -1532,6 +2044,8 @@ class AppView(tk.Tk):
                 self._task_selected_draft_point_index = None
                 self._task_dragging_annotation_body = True
                 self._task_drag_last_canvas_point = (canvas_x, canvas_y)
+                if self._task_status_var is not None:
+                    self._task_status_var.set("Przesuwanie calego bounding boxa. Po zmianie nacisnij Enter, aby zapisac.")
             self._render_task_annotation_overlay()
             return
 
@@ -1611,6 +2125,30 @@ class AppView(tk.Tk):
             )
 
     def _on_task_image_drag(self, event: tk.Event) -> None:
+        if self._task_move_all_start is not None and self._task_move_all_original_definitions:
+            canvas_x, canvas_y = self._get_task_canvas_event_coords(event)
+            point = self._to_task_normalized_point(canvas_x, canvas_y)
+            if point is None:
+                return
+            delta_x = float(point["x"]) - self._task_move_all_start[0]
+            delta_y = float(point["y"]) - self._task_move_all_start[1]
+            all_points = [
+                point_item
+                for definition in self._task_move_all_original_definitions.values()
+                for point_item in definition.get("points", [])
+                if isinstance(point_item, dict) and "x" in point_item and "y" in point_item
+            ]
+            if not all_points:
+                return
+            delta_x = min(1.0 - max(float(item["x"]) for item in all_points), max(-min(float(item["x"]) for item in all_points), delta_x))
+            delta_y = min(1.0 - max(float(item["y"]) for item in all_points), max(-min(float(item["y"]) for item in all_points), delta_y))
+            for annotation in self._task_current_annotations:
+                original = self._task_move_all_original_definitions.get(annotation.id)
+                if original is not None:
+                    annotation.annotation_definition = self._shift_annotation_definition(original, delta_x, delta_y)
+            self._render_task_annotation_overlay()
+            return
+
         if self._task_dragging_annotation_body and self._task_drag_last_canvas_point is not None:
             if self._task_image_render_box is None or not self._task_current_draft_points:
                 self._task_dragging_annotation_body = False
@@ -1679,6 +2217,17 @@ class AppView(tk.Tk):
         self._render_task_annotation_overlay()
 
     def _on_task_image_release(self, _event: tk.Event) -> None:
+        if self._task_move_all_start is not None:
+            self._task_move_all_start = None
+            updates = [
+                (annotation.id, annotation.annotation_definition)
+                for annotation in self._task_current_annotations
+                if annotation.id in self._task_move_all_original_definitions and annotation.annotation_definition is not None
+            ]
+            self._task_move_all_original_definitions = {}
+            if updates and self._update_annotations_callback is not None:
+                self._update_annotations_callback(updates)
+            return
         if self._task_dragging_annotation_body:
             self._task_dragging_annotation_body = False
             self._task_drag_last_canvas_point = None
@@ -1753,6 +2302,45 @@ class AppView(tk.Tk):
         if label_template is not None and self._task_status_var is not None:
             self._task_status_var.set(self._describe_task_draft_state(label_template, label_template.preview_definition))
 
+    def _clear_current_image_annotations(self) -> None:
+        self._clear_task_annotation_draft()
+        if self._clear_image_annotations_callback is not None:
+            self._clear_image_annotations_callback()
+
+    def _toggle_move_all_labels(self) -> None:
+        if self._task_editing_annotation_id is not None:
+            self._handle_task_annotation_submit()
+        self._task_move_all_enabled = not self._task_move_all_enabled
+        self._task_move_all_start = None
+        self._task_move_all_original_definitions = {}
+        if self._task_move_all_button is not None:
+            self._task_move_all_button.configure(
+                text="Finish moving all (Enter)" if self._task_move_all_enabled else "Move all labels"
+            )
+        if self._task_annotation_canvas is not None:
+            self._task_annotation_canvas.configure(cursor="fleur" if self._task_move_all_enabled else "crosshair")
+        if self._task_status_var is not None:
+            self._task_status_var.set(
+                "Przeciagnij obraz, aby przesunac wszystkie etykiety jednoczesnie."
+                if self._task_move_all_enabled
+                else "Tryb przesuwania wszystkich etykiet zakonczony."
+            )
+
+    def _shift_annotation_definition(
+        self,
+        definition: dict[str, object],
+        delta_x: float,
+        delta_y: float,
+    ) -> dict[str, object]:
+        shifted = deepcopy(definition)
+        points = shifted.get("points", [])
+        if isinstance(points, list):
+            for point in points:
+                if isinstance(point, dict) and "x" in point and "y" in point:
+                    point["x"] = round(float(point["x"]) + delta_x, 4)
+                    point["y"] = round(float(point["y"]) + delta_y, 4)
+        return shifted
+
     def _build_task_annotation_definition(self) -> dict[str, object] | None:
         label_id = self._resolve_task_label_id(self.task_label_var.get() if hasattr(self, "task_label_var") else "")
         label_template = self._task_label_templates_by_id.get(label_id)
@@ -1813,6 +2401,24 @@ class AppView(tk.Tk):
         label_id = self._resolve_task_label_id(self.task_label_var.get() if hasattr(self, "task_label_var") else "")
         label_template = self._task_label_templates_by_id.get(label_id)
         return label_template is not None and label_template.label_type == "Bounding box"
+
+    def _is_point_in_bbox_center_area(self, canvas_x: float, canvas_y: float) -> bool:
+        if not self._is_task_bbox_draft_active():
+            return False
+        corners = self._get_bbox_corner_points(self._task_current_draft_points)
+        if len(corners) < 2:
+            return False
+
+        left, top = self._to_task_canvas_point(corners[0])
+        right, bottom = self._to_task_canvas_point(corners[1])
+        width = max(0.0, right - left)
+        height = max(0.0, bottom - top)
+        horizontal_inset = width * 0.2
+        vertical_inset = height * 0.2
+        return (
+            left + horizontal_inset <= canvas_x <= right - horizontal_inset
+            and top + vertical_inset <= canvas_y <= bottom - vertical_inset
+        )
 
     def _get_bbox_corner_points(self, points: list[dict[str, float]]) -> list[dict[str, float]]:
         if len(points) < 2:
@@ -1920,34 +2526,49 @@ class AppView(tk.Tk):
         image_path = self._task_current_image_path
         if image_path and Path(image_path).exists() and Image is not None and ImageTk is not None and ImageOps is not None:
             if self._task_source_image_path != image_path or self._task_source_image is None:
-                self._task_source_image = Image.open(image_path)
-                self._task_source_image_path = image_path
+                self._close_task_source_image()
+                try:
+                    with Image.open(image_path) as source_image:
+                        self._task_source_image = source_image.convert("RGB")
+                    self._task_source_image_path = image_path
+                except OSError:
+                    self._task_source_image = None
+                    self._task_source_image_path = None
+            if self._task_source_image is None:
+                canvas.create_text(
+                    viewport_width / 2,
+                    viewport_height / 2,
+                    text="Nie udalo sie zaladowac obrazu do annotacji",
+                    fill="#e5e7eb",
+                    tags=("task_message",),
+                )
+                return
+            target_width, target_height = self._limit_bitmap_size(
+                max(1, round(viewport_width * self._task_image_zoom)),
+                max(1, round(viewport_height * self._task_image_zoom)),
+            )
             image = ImageOps.contain(
                 self._task_source_image,
                 (
-                    max(1, round(viewport_width * self._task_image_zoom)),
-                    max(1, round(viewport_height * self._task_image_zoom)),
+                    target_width,
+                    target_height,
                 ),
             )
             photo = ImageTk.PhotoImage(image)
+            previous_photo = self._task_image_photo
             self._task_image_photo = photo
             pending_zoom_anchor = self._task_pending_zoom_canvas_anchor
-            if pending_zoom_anchor is not None:
-                local_x, local_y, anchor_canvas_x, anchor_canvas_y = pending_zoom_anchor
-                left = anchor_canvas_x - local_x * image.width
-                top = anchor_canvas_y - local_y * image.height
-            else:
-                left = max(0.0, (viewport_width - image.width) / 2)
-                top = max(0.0, (viewport_height - image.height) / 2)
+            left = viewport_width / 2
+            top = viewport_height / 2
             right = left + image.width
             bottom = top + image.height
             self._task_image_render_box = (left, top, right, bottom)
             canvas.configure(
                 scrollregion=(
-                    min(0.0, left),
-                    min(0.0, top),
-                    max(viewport_width, right),
-                    max(viewport_height, bottom),
+                    0.0,
+                    0.0,
+                    image.width + viewport_width,
+                    image.height + viewport_height,
                 )
             )
             if self._task_annotation_image_item is None:
@@ -1956,10 +2577,12 @@ class AppView(tk.Tk):
                 canvas.coords(self._task_annotation_image_item, left, top)
                 canvas.itemconfigure(self._task_annotation_image_item, image=photo)
             canvas.tag_lower("task_image")
+            self._release_tk_photo(previous_photo)
         else:
             canvas.delete("annotation_overlay")
-            self._task_source_image = None
-            self._task_source_image_path = None
+            self._close_task_source_image()
+            self._release_tk_photo(self._task_image_photo)
+            self._task_image_photo = None
             if self._task_annotation_image_item is not None:
                 canvas.delete(self._task_annotation_image_item)
                 self._task_annotation_image_item = None
@@ -1974,10 +2597,68 @@ class AppView(tk.Tk):
 
         self._render_task_annotation_overlay()
         if self._task_pending_zoom_canvas_anchor is not None:
-            _local_x, _local_y, _anchor_canvas_x, _anchor_canvas_y = self._task_pending_zoom_canvas_anchor
+            local_x, local_y, pointer_x, pointer_y = self._task_pending_zoom_canvas_anchor
             self._task_pending_zoom_canvas_anchor = None
+            left, top, right, bottom = self._task_image_render_box
+            self._move_task_canvas_to_anchor(
+                left + local_x * (right - left),
+                top + local_y * (bottom - top),
+                pointer_x,
+                pointer_y,
+            )
+        elif self._task_force_center_on_next_render and self._task_image_render_box is not None:
+            left, top, right, bottom = self._task_image_render_box
+            self._move_task_canvas_to_anchor(
+                (left + right) / 2,
+                (top + bottom) / 2,
+                viewport_width / 2,
+                viewport_height / 2,
+            )
+            self._task_force_center_on_next_render = False
         else:
             self._restore_task_canvas_focus(canvas_focus)
+
+    def _center_task_image_horizontally(self, viewport_width: float) -> None:
+        if self._task_annotation_canvas is None or self._task_image_render_box is None:
+            return
+        canvas = self._task_annotation_canvas
+        scroll_region = canvas.cget("scrollregion")
+        if not isinstance(scroll_region, str):
+            return
+        parts = scroll_region.split()
+        if len(parts) != 4:
+            return
+
+        region_left, _region_top, region_right, _region_bottom = [float(value) for value in parts]
+        region_width = max(1.0, region_right - region_left)
+        safe_viewport_width = max(1.0, float(viewport_width))
+        if region_width <= safe_viewport_width:
+            canvas.xview_moveto(0.0)
+            return
+
+        left, _top, right, _bottom = self._task_image_render_box
+        image_center_x = (left + right) / 2
+        target_left = image_center_x - (safe_viewport_width / 2)
+        x_fraction = (target_left - region_left) / region_width
+        canvas.xview_moveto(min(1.0, max(0.0, x_fraction)))
+
+    def _on_task_canvas_configure(self, event: tk.Event) -> None:
+        if self._task_annotation_canvas is None or self._task_current_image_path is None:
+            return
+        if int(event.width) <= 1 or int(event.height) <= 1:
+            return
+        if self._task_canvas_resize_after_id is not None:
+            self.after_cancel(self._task_canvas_resize_after_id)
+        self._task_canvas_resize_after_id = self.after(30, self._render_resized_task_canvas)
+
+    def _render_resized_task_canvas(self) -> None:
+        self._task_canvas_resize_after_id = None
+        if self._task_annotation_canvas is None or not self._task_annotation_canvas.winfo_exists():
+            return
+        self._task_pending_canvas_focus = None
+        self._task_pending_zoom_canvas_anchor = None
+        self._task_force_center_on_next_render = True
+        self._render_task_annotation_canvas()
 
     def _move_task_canvas_to_anchor(
         self,
@@ -2009,13 +2690,13 @@ class AppView(tk.Tk):
         if region_width <= viewport_width:
             canvas.xview_moveto(0.0)
         else:
-            x_fraction = (target_left - region_left) / max(1.0, region_width - viewport_width)
+            x_fraction = (target_left - region_left) / region_width
             canvas.xview_moveto(min(1.0, max(0.0, x_fraction)))
 
         if region_height <= viewport_height:
             canvas.yview_moveto(0.0)
         else:
-            y_fraction = (target_top - region_top) / max(1.0, region_height - viewport_height)
+            y_fraction = (target_top - region_top) / region_height
             canvas.yview_moveto(min(1.0, max(0.0, y_fraction)))
 
     def _draw_task_annotation_shape(
@@ -2248,7 +2929,9 @@ class AppView(tk.Tk):
         self._refresh_task_submit_button()
         self._render_task_annotation_overlay()
         if self._task_status_var is not None:
-            self._task_status_var.set("Tryb edycji aktywny. Przesuwaj punkty/rogi, aby zmieniac polozenie i rozmiar, a potem kliknij 'Zapisz polozenie keypointow'.")
+            self._task_status_var.set(
+                "Tryb edycji aktywny. Przesuwaj punkty/rogi, aby zmieniac polozenie i rozmiar, a potem nacisnij Enter, aby zapisac."
+            )
 
     def _delete_selected_annotation(self, _event: tk.Event | None = None) -> str | None:
         if not self._delete_annotation_callback:
@@ -2278,27 +2961,63 @@ class AppView(tk.Tk):
     def _change_image(self, step: int) -> None:
         if self._task_editing_annotation_id is not None:
             if self._task_status_var is not None:
-                self._task_status_var.set("Najpierw zapisz nowe polozenie keypointow albo wyczysc szkic, a dopiero potem zmien obraz.")
+                self._task_status_var.set("Najpierw zapisz zmienione polozenie annotacji (Enter/N) albo wyczysc szkic, a dopiero potem zmien obraz.")
             return
         if self._change_image_callback:
             combo_value = self.task_label_var.get() if hasattr(self, "task_label_var") else ""
             self._change_image_callback(step, combo_value, self._build_task_annotation_definition())
 
     def _bind_task_navigation_keys(self) -> None:
-        self.bind("<Left>", self._go_to_previous_image)
-        self.bind("<Right>", self._go_to_next_image)
+        self.bind("<Left>", self._pan_canvas_left)
+        self.bind("<Right>", self._pan_canvas_right)
+        self.bind("<Up>", self._pan_canvas_up)
+        self.bind("<Down>", self._pan_canvas_down)
+        self.bind("<Return>", self._shortcut_submit_annotation)
+        self.bind("<KP_Enter>", self._shortcut_submit_annotation)
         self.bind("<Delete>", self._delete_selected_annotation)
+        self.bind("<a>", self._go_to_previous_image)
+        self.bind("<A>", self._go_to_previous_image)
+        self.bind("<d>", self._go_to_next_image)
+        self.bind("<D>", self._go_to_next_image)
         self.bind("<c>", self._shortcut_clear_draft)
         self.bind("<C>", self._shortcut_clear_draft)
         self.bind("<v>", self._shortcut_copy_previous)
         self.bind("<V>", self._shortcut_copy_previous)
+        self.bind("<Control-c>", self._copy_selected_annotation)
+        self.bind("<Control-C>", self._copy_selected_annotation)
+        self.bind("<Control-v>", self._paste_copied_annotation)
+        self.bind("<Control-V>", self._paste_copied_annotation)
         self.bind("<n>", self._shortcut_submit_annotation)
         self.bind("<N>", self._shortcut_submit_annotation)
+
+    def _pan_task_canvas(self, delta_x: float = 0.0, delta_y: float = 0.0) -> str | None:
+        if self._task_annotation_canvas is None:
+            return None
+
+        if abs(delta_x) > 1e-12:
+            start_x, _end_x = self._task_annotation_canvas.xview()
+            self._task_annotation_canvas.xview_moveto(min(1.0, max(0.0, float(start_x) + delta_x)))
+        if abs(delta_y) > 1e-12:
+            start_y, _end_y = self._task_annotation_canvas.yview()
+            self._task_annotation_canvas.yview_moveto(min(1.0, max(0.0, float(start_y) + delta_y)))
+        return "break"
+
+    def _pan_canvas_left(self, _event: tk.Event | None = None) -> str | None:
+        return self._pan_task_canvas(-0.015, 0.0)
+
+    def _pan_canvas_right(self, _event: tk.Event | None = None) -> str | None:
+        return self._pan_task_canvas(0.015, 0.0)
+
+    def _pan_canvas_up(self, _event: tk.Event | None = None) -> str | None:
+        return self._pan_task_canvas(0.0, -0.015)
+
+    def _pan_canvas_down(self, _event: tk.Event | None = None) -> str | None:
+        return self._pan_task_canvas(0.0, 0.015)
 
     def _shortcut_clear_draft(self, _event: tk.Event | None = None) -> str | None:
         if self._task_annotation_canvas is None:
             return None
-        self._clear_task_annotation_draft()
+        self._clear_current_image_annotations()
         return "break"
 
     def _shortcut_copy_previous(self, _event: tk.Event | None = None) -> str | None:
@@ -2307,9 +3026,43 @@ class AppView(tk.Tk):
         self._copy_task_annotation_from_previous_image()
         return "break"
 
+    def _copy_selected_annotation(self, _event: tk.Event | None = None) -> str | None:
+        if self._task_annotation_canvas is None or self._task_selected_annotation_id is None:
+            return None
+        annotation = self._task_annotations_by_id.get(self._task_selected_annotation_id)
+        if annotation is None or annotation.label_template_id is None:
+            return None
+        definition = annotation.annotation_definition
+        if self._task_editing_annotation_id == annotation.id:
+            definition = self._build_task_annotation_definition()
+        self._task_annotation_clipboard = (
+            annotation.label_template_id,
+            annotation.note or "",
+            deepcopy(definition),
+        )
+        if self._task_status_var is not None:
+            self._task_status_var.set(f"Skopiowano etykiete '{annotation.label_name}'.")
+        return "break"
+
+    def _paste_copied_annotation(self, _event: tk.Event | None = None) -> str | None:
+        if self._task_annotation_canvas is None or self._task_annotation_clipboard is None:
+            return None
+        if self._task_editing_annotation_id is not None:
+            self._handle_task_annotation_submit()
+        label_id, note, definition = self._task_annotation_clipboard
+        if label_id not in self._task_label_templates_by_id or self._add_annotation_callback is None:
+            if self._task_status_var is not None:
+                self._task_status_var.set("Skopiowana etykieta nie jest dostepna w tym projekcie.")
+            return "break"
+        self._add_annotation_callback(label_id, note, deepcopy(definition))
+        return "break"
+
     def _shortcut_submit_annotation(self, _event: tk.Event | None = None) -> str | None:
         if self._task_annotation_canvas is None:
             return None
+        if self._task_move_all_enabled:
+            self._toggle_move_all_labels()
+            return "break"
         self._request_task_submit()
         return "break"
 
@@ -2326,15 +3079,31 @@ class AppView(tk.Tk):
         return "break"
 
     def _reset_content(self) -> ttk.Frame:
+        if self._task_canvas_resize_after_id is not None:
+            self.after_cancel(self._task_canvas_resize_after_id)
+            self._task_canvas_resize_after_id = None
+        self._release_widget_images(self.content)
         for widget in self.content.winfo_children():
             widget.destroy()
         self.unbind("<Left>")
         self.unbind("<Right>")
+        self.unbind("<Up>")
+        self.unbind("<Down>")
+        self.unbind("<Return>")
+        self.unbind("<KP_Enter>")
         self.unbind("<Delete>")
+        self.unbind("<a>")
+        self.unbind("<A>")
+        self.unbind("<d>")
+        self.unbind("<D>")
         self.unbind("<c>")
         self.unbind("<C>")
         self.unbind("<v>")
         self.unbind("<V>")
+        self.unbind("<Control-c>")
+        self.unbind("<Control-C>")
+        self.unbind("<Control-v>")
+        self.unbind("<Control-V>")
         self.unbind("<n>")
         self.unbind("<N>")
         if self._task_label_picker is not None and self._task_label_picker.winfo_exists():
@@ -2352,12 +3121,14 @@ class AppView(tk.Tk):
         self._task_dragging_draft_point = False
         self._task_dragging_new_bbox = False
         self._task_image_render_box = None
+        self._release_tk_photo(self._task_image_photo)
         self._task_image_photo = None
-        self._task_source_image = None
-        self._task_source_image_path = None
+        self._close_task_source_image()
         self._task_annotation_image_item = None
         self._task_pending_canvas_focus = None
         self._task_pending_zoom_canvas_anchor = None
+        self._task_force_center_on_next_render = False
+        self._task_canvas_resize_after_id = None
         self._task_status_var = None
         self._task_template_info_var = None
         self._task_template_preview_holder = None
@@ -2374,6 +3145,10 @@ class AppView(tk.Tk):
         self._task_is_panning = False
         self._task_dragging_annotation_body = False
         self._task_drag_last_canvas_point = None
+        self._task_move_all_enabled = False
+        self._task_move_all_start = None
+        self._task_move_all_original_definitions = {}
+        self._task_move_all_button = None
         self._task_tooltips = []
         frame = ttk.Frame(self.content)
         frame.grid(row=0, column=0, sticky="nsew")
@@ -2430,43 +3205,51 @@ class AppView(tk.Tk):
     def _find_annotation_at_canvas_point(self, canvas_x: float, canvas_y: float) -> int | None:
         if self._task_image_render_box is None:
             return None
-        point_radius = 10.0
-        line_radius = 8.0
 
         for annotation in reversed(self._task_current_annotations):
             definition = annotation.annotation_definition
             if definition is None:
                 continue
-            points = definition.get("points", [])
-            if not isinstance(points, list) or not points:
-                continue
-            canvas_points = [
-                self._to_task_canvas_point(point)
-                for point in points
-                if isinstance(point, dict) and "x" in point and "y" in point
-            ]
-            if not canvas_points:
-                continue
-
-            if any((point_x - canvas_x) ** 2 + (point_y - canvas_y) ** 2 <= point_radius**2 for point_x, point_y in canvas_points):
+            if self._is_canvas_point_on_annotation(canvas_x, canvas_y, definition, annotation.label_type):
                 return annotation.id
-
-            shape_type = str(definition.get("type") or annotation.label_type)
-            if shape_type == "Bounding box" and len(canvas_points) >= 2:
-                (x0, y0), (x1, y1) = canvas_points[:2]
-                left, right = sorted((x0, x1))
-                top, bottom = sorted((y0, y1))
-                if left <= canvas_x <= right and top <= canvas_y <= bottom:
-                    return annotation.id
-                continue
-
-            if shape_type in {"Polyline", "Skeleton", "Polygon", "Segmentacja (maska)"} and len(canvas_points) >= 2:
-                if self._is_point_close_to_polyline(canvas_x, canvas_y, canvas_points, line_radius):
-                    return annotation.id
-                if shape_type in {"Polygon", "Segmentacja (maska)"} and len(canvas_points) >= 3:
-                    if self._is_point_inside_polygon(canvas_x, canvas_y, canvas_points):
-                        return annotation.id
         return None
+
+    def _is_canvas_point_on_annotation(
+        self,
+        canvas_x: float,
+        canvas_y: float,
+        definition: dict[str, object],
+        fallback_label_type: str,
+    ) -> bool:
+        point_radius = 10.0
+        line_radius = 8.0
+        points = definition.get("points", [])
+        if not isinstance(points, list) or not points:
+            return False
+        canvas_points = [
+            self._to_task_canvas_point(point)
+            for point in points
+            if isinstance(point, dict) and "x" in point and "y" in point
+        ]
+        if not canvas_points:
+            return False
+
+        if any((point_x - canvas_x) ** 2 + (point_y - canvas_y) ** 2 <= point_radius**2 for point_x, point_y in canvas_points):
+            return True
+
+        shape_type = str(definition.get("type") or fallback_label_type)
+        if shape_type == "Bounding box" and len(canvas_points) >= 2:
+            (x0, y0), (x1, y1) = canvas_points[:2]
+            left, right = sorted((x0, x1))
+            top, bottom = sorted((y0, y1))
+            return left <= canvas_x <= right and top <= canvas_y <= bottom
+
+        if shape_type in {"Polyline", "Skeleton", "Polygon", "Segmentacja (maska)"} and len(canvas_points) >= 2:
+            if self._is_point_close_to_polyline(canvas_x, canvas_y, canvas_points, line_radius):
+                return True
+            if shape_type in {"Polygon", "Segmentacja (maska)"} and len(canvas_points) >= 3:
+                return self._is_point_inside_polygon(canvas_x, canvas_y, canvas_points)
+        return False
 
     def _is_point_close_to_polyline(
         self,
@@ -2518,7 +3301,170 @@ class AppView(tk.Tk):
             previous_index = current_index
         return inside
 
+    def _render_annotated_preview(
+        self,
+        parent: ttk.Frame,
+        image_path: str | None,
+        size: tuple[int, int],
+        fallback_text: str,
+        annotations: list[AnnotationRecord],
+    ) -> None:
+        for child in parent.winfo_children():
+            child.destroy()
+
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+        background = "#0f172a"
+        canvas = tk.Canvas(
+            parent,
+            width=size[0],
+            height=size[1],
+            background=background,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        canvas.grid(row=0, column=0)
+
+        if not image_path or not Path(image_path).exists() or Image is None or ImageTk is None or ImageOps is None:
+            canvas.create_text(size[0] / 2, size[1] / 2, text=fallback_text, fill="#e5e7eb", justify="center")
+            return
+
+        try:
+            with Image.open(image_path) as source:
+                source.thumbnail(size, Image.Resampling.LANCZOS)
+                image = source.convert("RGB")
+        except OSError:
+            canvas.create_text(size[0] / 2, size[1] / 2, text=fallback_text, fill="#e5e7eb", justify="center")
+            return
+
+        photo = ImageTk.PhotoImage(image)
+        canvas._preview_photo = photo
+        image_left = (size[0] - image.width) / 2
+        image_top = (size[1] - image.height) / 2
+        canvas.create_image(image_left, image_top, image=photo, anchor="nw")
+
+        colors = ("#38bdf8", "#f59e0b", "#22c55e", "#f472b6", "#a78bfa")
+        classification_names: list[str] = []
+        for annotation_index, annotation in enumerate(annotations):
+            if not annotation.is_visible:
+                continue
+            definition = annotation.annotation_definition
+            if not isinstance(definition, dict):
+                classification_names.append(annotation.label_name)
+                continue
+            points = definition.get("points", [])
+            if not isinstance(points, list):
+                continue
+            canvas_points: list[tuple[float, float, dict]] = []
+            for point in points:
+                if not isinstance(point, dict) or "x" not in point or "y" not in point:
+                    continue
+                x_pos = image_left + min(1.0, max(0.0, float(point["x"]))) * image.width
+                y_pos = image_top + min(1.0, max(0.0, float(point["y"]))) * image.height
+                canvas_points.append((x_pos, y_pos, point))
+            if not canvas_points:
+                continue
+
+            color = colors[annotation_index % len(colors)]
+            label_type = str(definition.get("type") or annotation.label_type)
+            label_x, label_y = canvas_points[0][0], canvas_points[0][1]
+            if label_type == "Bounding box" and len(canvas_points) >= 2:
+                left, right = sorted((canvas_points[0][0], canvas_points[1][0]))
+                top, bottom = sorted((canvas_points[0][1], canvas_points[1][1]))
+                canvas.create_rectangle(left, top, right, bottom, outline=color, width=2)
+                label_x, label_y = left, top
+            else:
+                if label_type in {"Polyline", "Skeleton", "Polygon", "Segmentacja (maska)"} and len(canvas_points) >= 2:
+                    flat_points = [value for x_pos, y_pos, _point in canvas_points for value in (x_pos, y_pos)]
+                    canvas.create_line(*flat_points, fill=color, width=2)
+                    if label_type in {"Polygon", "Segmentacja (maska)"} and len(canvas_points) >= 3:
+                        canvas.create_line(
+                            canvas_points[-1][0],
+                            canvas_points[-1][1],
+                            canvas_points[0][0],
+                            canvas_points[0][1],
+                            fill=color,
+                            width=2,
+                        )
+                for x_pos, y_pos, point in canvas_points:
+                    hidden = int(point.get("visibility", 2)) <= 0
+                    canvas.create_oval(
+                        x_pos - 3,
+                        y_pos - 3,
+                        x_pos + 3,
+                        y_pos + 3,
+                        fill="" if hidden else color,
+                        outline="#cbd5e1" if hidden else "#ffffff",
+                    )
+            canvas.create_text(
+                label_x + 3,
+                max(image_top + 2, label_y - 2),
+                text=annotation.label_name,
+                fill=color,
+                anchor="sw",
+                font=("Segoe UI", 7, "bold"),
+            )
+
+        if classification_names:
+            canvas.create_text(
+                image_left + 4,
+                image_top + 4,
+                text=", ".join(classification_names),
+                fill="#38bdf8",
+                anchor="nw",
+                width=max(20, image.width - 8),
+                font=("Segoe UI", 7, "bold"),
+            )
+
+    def _release_widget_images(self, root: tk.Misc) -> None:
+        for child in root.winfo_children():
+            self._release_widget_images(child)
+        photo = getattr(root, "_preview_photo", None)
+        if photo is None:
+            return
+        self._release_tk_photo(photo)
+        root._preview_photo = None
+
+    def _release_tk_photo(self, photo) -> None:
+        if photo is None:
+            return
+        try:
+            self.tk.call("image", "delete", str(photo))
+        except tk.TclError:
+            pass
+
+    def _close_task_source_image(self) -> None:
+        if self._task_source_image is not None:
+            try:
+                self._task_source_image.close()
+            except OSError:
+                pass
+        self._task_source_image = None
+        self._task_source_image_path = None
+
+    def _limit_bitmap_size(self, width: int, height: int) -> tuple[int, int]:
+        safe_width = max(1, int(width))
+        safe_height = max(1, int(height))
+
+        max_edge = max(1, int(self.TASK_MAX_BITMAP_EDGE))
+        max_pixels = max(1, int(self.TASK_MAX_BITMAP_PIXELS))
+        scale = 1.0
+
+        longest_edge = max(safe_width, safe_height)
+        if longest_edge > max_edge:
+            scale = min(scale, max_edge / float(longest_edge))
+
+        pixel_count = safe_width * safe_height
+        if pixel_count > max_pixels:
+            scale = min(scale, (max_pixels / float(pixel_count)) ** 0.5)
+
+        if scale < 1.0:
+            safe_width = max(1, int(round(safe_width * scale)))
+            safe_height = max(1, int(round(safe_height * scale)))
+        return safe_width, safe_height
+
     def _render_preview(self, parent: ttk.Frame, image_path: str | None, size: tuple[int, int], fallback_text: str) -> None:
+        self._release_widget_images(parent)
         for child in parent.winfo_children():
             child.destroy()
 
@@ -2527,12 +3473,21 @@ class AppView(tk.Tk):
         background = ttk.Style(self).lookup(parent.cget("style"), "background") or self.cget("background")
 
         if image_path and Path(image_path).exists() and Image is not None and ImageTk is not None and ImageOps is not None:
-            image = Image.open(image_path)
-            image = ImageOps.contain(image, size)
+            try:
+                with Image.open(image_path) as source_image:
+                    image = ImageOps.contain(source_image.convert("RGB"), size)
+            except OSError:
+                image = None
+            if image is None:
+                tk.Label(parent, text=fallback_text, anchor="center", justify="center", background=background, borderwidth=0).grid(
+                    row=0,
+                    column=0,
+                )
+                return
             photo = ImageTk.PhotoImage(image)
             self._image_cache = photo
             label = tk.Label(parent, image=photo, background=background, borderwidth=0, highlightthickness=0)
-            label.image = photo
+            label._preview_photo = photo
             label.grid(row=0, column=0)
             return
 

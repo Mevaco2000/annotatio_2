@@ -5,3 +5,7 @@ __pycache__/
 exports/
 database/session_prefill_smoke.sqlite
 projects/
+runs/
+verification_runs/
+*.pt
+database/annotatio.sqlite

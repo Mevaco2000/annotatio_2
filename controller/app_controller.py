@@ -16,8 +16,11 @@ from gui.dialogs import (
     ImportDatasetDialog,
     MergeProjectsDialog,
     ImportTypeFilterDialog,
-    MergeDialog,
+    MergeTasksDialog,
     ModelInferenceDialog,
+    ModelLoopDialog,
+    TrainingProgressDialog,
+    YoloTrainingDialog,
 )
 from model.entities import LabelTemplate, SessionState
 from model.labels_checks_service import LabelsChecksService
@@ -32,7 +35,7 @@ class AppController:
         self.database = DatabaseManager(database_path)
         self.repository = AppRepository(self.database)
         self.service = AppService(self.repository, self.root_dir / "projects")
-        self.labels_checks_service = LabelsChecksService()
+        self.labels_checks_service = LabelsChecksService(self.repository, self.root_dir / "verification_runs")
         self.view = AppView()
 
         self.current_page = "home"
@@ -40,16 +43,34 @@ class AppController:
         self.current_task_id: int | None = None
         self.current_image_index = 0
         self._task_workspace_cache: dict | None = None
+        self._task_image_order: list[int] | None = None
+        self._model_loop_results_task_id: int | None = None
+        self._model_loop_results: list[dict[str, object]] = []
+        self._model_loop_results_page = 0
         self.session_state = SessionState()
 
         self._bind_callbacks()
 
     def _get_task_workspace(self, task_id: int, force_reload: bool = False) -> dict:
         if not force_reload and self.current_task_id == task_id and self._task_workspace_cache is not None:
-            return self._task_workspace_cache
-        workspace = self.service.get_task_workspace(task_id)
-        self._task_workspace_cache = workspace
-        return workspace
+            workspace = self._task_workspace_cache
+        else:
+            workspace = self.service.get_task_workspace(task_id)
+            self._task_workspace_cache = workspace
+        return self._apply_task_image_order(workspace)
+
+    def _apply_task_image_order(self, workspace: dict) -> dict:
+        if not self._task_image_order:
+            return workspace
+        images_by_id = {image.id: image for image in workspace["images"]}
+        ordered_workspace = dict(workspace)
+        ordered_workspace["images"] = [
+            images_by_id[image_id]
+            for image_id in self._task_image_order
+            if image_id in images_by_id
+        ]
+        ordered_workspace["image_order_label"] = "Ranking Model in the loop"
+        return ordered_workspace
 
     def _invalidate_task_workspace_cache(self) -> None:
         self._task_workspace_cache = None
@@ -67,16 +88,30 @@ class AppController:
         self.view.set_delete_task_callback(self.delete_task)
         self.view.set_merge_projects_callback(self.open_merge_projects_dialog)
         self.view.set_merge_tasks_callback(self.open_merge_tasks_dialog)
+        self.view.set_train_yolo_callback(self.open_yolo_training_dialog)
         self.view.set_add_annotation_callback(self.add_annotation)
         self.view.set_update_annotation_callback(self.update_annotation)
+        self.view.set_update_annotations_callback(self.update_annotations)
         self.view.set_toggle_annotation_callback(self.toggle_annotation_visibility)
         self.view.set_delete_annotation_callback(self.delete_annotation)
+        self.view.set_clear_image_annotations_callback(self.clear_current_image_annotations)
         self.view.set_delete_image_callback(self.delete_current_image)
         self.view.set_auto_label_callback(self.auto_label_current_image)
         self.view.set_auto_label_task_callback(self.auto_label_task_images)
         self.view.set_run_last_model_callback(self.run_last_model_for_current_image)
         self.view.set_copy_previous_annotation_callback(self.copy_annotation_from_previous_image)
         self.view.set_change_image_callback(self.change_image)
+        self.view.set_labels_checks_callbacks(
+            self.open_labels_checks_project,
+            self.open_labels_checks_task,
+            self.find_task_duplicates,
+            self.run_task_model_loop,
+            self.open_checked_image,
+            self.delete_checked_image,
+            self.delete_duplicates_in_group,
+            self.delete_duplicates_in_all_groups,
+            self.return_to_model_loop_results,
+        )
         self.view.set_close_callback(self.on_close)
 
     def _run_dataset_import_with_progress(self, action):
@@ -220,6 +255,57 @@ class AppController:
             raise state["error"]
         return state["result"]
 
+    def _run_background_action_with_progress(self, title: str, status_text: str, action) -> Exception | None:
+        progress_dialog = BatchProgressDialog(self.view, title, 1)
+        progress_dialog.status_var.set(status_text)
+        progress_dialog.counter_var.set("0 / 1")
+        progress_dialog.details_var.set("Trwa operacja...")
+        progress_dialog.progress.configure(maximum=1, value=0)
+        progress_dialog.set_indeterminate(True)
+        progress_dialog._refresh()
+
+        event_queue: Queue = Queue()
+        state: dict[str, object] = {"done": False, "error": None}
+
+        def worker() -> None:
+            try:
+                action()
+                event_queue.put(("done",))
+            except Exception as error:
+                event_queue.put(("error", error))
+
+        def poll_queue() -> None:
+            while True:
+                try:
+                    event = event_queue.get_nowait()
+                except Empty:
+                    break
+
+                event_type = event[0]
+                if event_type == "done":
+                    state["done"] = True
+                elif event_type == "error":
+                    state["done"] = True
+                    state["error"] = event[1]
+
+            if bool(state["done"]):
+                progress_dialog.set_indeterminate(False)
+                progress_dialog.progress.configure(value=1)
+                progress_dialog.counter_var.set("1 / 1")
+                progress_dialog.details_var.set("Operacja zakonczona.")
+                progress_dialog._refresh()
+                if progress_dialog.winfo_exists():
+                    progress_dialog.close()
+                return
+
+            if progress_dialog.winfo_exists():
+                self.view.after(50, poll_queue)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.view.after(0, poll_queue)
+        progress_dialog.wait_window(progress_dialog)
+        return state["error"] if isinstance(state["error"], Exception) else None
+
     def _resolve_allowed_label_types(self, dataset_folder: str, dataset_format: str) -> list[str] | None:
         detected_types = self.service.detect_dataset_annotation_types(dataset_folder, dataset_format)
         if len(detected_types) <= 1:
@@ -319,6 +405,7 @@ class AppController:
 
         indexes = list(target_image_indexes) if target_image_indexes is not None else [self.current_image_index]
         total_added_count = 0
+        failed_images: list[tuple[int, str, str]] = []
         progress_dialog = BatchProgressDialog(self.view, "Autolabeling taska", len(indexes)) if len(indexes) > 1 else None
         try:
             for progress_index, image_index in enumerate(indexes, start=1):
@@ -332,34 +419,42 @@ class AppController:
                         project_labels=workspace["labels"],
                         config=payload,
                     )
-                    if progress_dialog is not None:
-                        progress_dialog.update_progress(progress_index, image_name, total_added_count)
-                except ValueError as error:
-                    if progress_dialog is not None:
-                        progress_dialog.close()
-                    if len(indexes) == 1:
-                        messagebox.showerror("Model", str(error), parent=self.view)
-                    else:
-                        messagebox.showerror(
-                            "Model",
-                            f"Autolabeling taska zostal przerwany na obrazie {progress_index}/{len(indexes)} ({image_name}). Dodano dotad {total_added_count} annotacji.\n\n{error}",
-                            parent=self.view,
-                        )
-                    return
+                except Exception as error:
+                    failed_images.append((progress_index, image_name, str(error)))
+
+                if progress_dialog is not None:
+                    progress_dialog.update_progress(progress_index, image_name, total_added_count)
         finally:
             if progress_dialog is not None and progress_dialog.winfo_exists():
                 progress_dialog.close()
 
         self._get_task_workspace(self.current_task_id, force_reload=True)
-        self.open_task(self.current_task_id)
-        if len(indexes) == 1:
-            messagebox.showinfo("Model", f"Dodano {total_added_count} annotacji z modelu.", parent=self.view)
+        self.open_task(self.current_task_id, preserve_image_order=True)
+        if not failed_images:
+            if len(indexes) == 1:
+                messagebox.showinfo("Model", f"Dodano {total_added_count} annotacji z modelu.", parent=self.view)
+                return
+            messagebox.showinfo(
+                "Model",
+                f"Przetworzono {len(indexes)} obrazow i dodano {total_added_count} annotacji z modelu.",
+                parent=self.view,
+            )
             return
-        messagebox.showinfo(
-            "Model",
-            f"Przetworzono {len(indexes)} obrazow i dodano {total_added_count} annotacji z modelu.",
-            parent=self.view,
+
+        preview_lines = [
+            f"{position}/{len(indexes)} ({image_name}): {error_text}"
+            for position, image_name, error_text in failed_images[:5]
+        ]
+        more_count = max(0, len(failed_images) - len(preview_lines))
+        details = "\n".join(preview_lines)
+        if more_count > 0:
+            details += f"\n... i jeszcze {more_count} bledow."
+
+        summary = (
+            f"Przetworzono {len(indexes)} obrazow. Dodano {total_added_count} annotacji. "
+            f"Bledy: {len(failed_images)}.\n\n{details}"
         )
+        messagebox.showwarning("Model", summary, parent=self.view)
 
     def open_page(self, page_name: str) -> None:
         routing = {
@@ -395,7 +490,407 @@ class AppController:
 
     def show_labels_checks_page(self) -> None:
         self.current_page = "labels-checks"
-        self.view.show_labels_checks_page(self.labels_checks_service.get_description())
+        self.current_project_id = None
+        self.current_task_id = None
+        self._invalidate_task_workspace_cache()
+        self.view.show_labels_checks_page(self.service.list_projects())
+
+    def open_labels_checks_project(self, project_id: int) -> None:
+        try:
+            project = self.service.get_project(project_id)
+        except ValueError as error:
+            messagebox.showerror("Weryfikacja", str(error), parent=self.view)
+            self.show_labels_checks_page()
+            return
+        self.current_page = "labels-checks"
+        self.current_project_id = project_id
+        self.current_task_id = None
+        self._invalidate_task_workspace_cache()
+        self.view.show_labels_checks_project_page(project, self.service.list_tasks(project_id))
+
+    def open_labels_checks_task(self, task_id: int) -> None:
+        try:
+            workspace = self.service.get_task_workspace(task_id)
+        except ValueError as error:
+            messagebox.showerror("Weryfikacja", str(error), parent=self.view)
+            return
+        self.current_page = "labels-checks"
+        self.current_project_id = workspace["project"].id
+        self.current_task_id = task_id
+        self._task_workspace_cache = workspace
+        self.view.show_labels_checks_task_page(workspace)
+
+    def find_task_duplicates(self, task_id: int, similarity_threshold: float) -> None:
+        workspace = self.service.get_task_workspace(task_id)
+        total_images = max(1, len(workspace["images"]))
+        cancel_event = threading.Event()
+        progress_dialog = BatchProgressDialog(self.view, "Wyszukiwanie duplikatów CLIP", total_images)
+        progress_dialog.enable_cancel(cancel_event.set)
+        progress_dialog.status_var.set("Ładowanie modelu CLIP...")
+        progress_dialog.details_var.set("Przygotowanie embeddingów obrazów.")
+        progress_dialog.set_indeterminate(True)
+        event_queue: Queue = Queue()
+        state: dict[str, object] = {"done": False, "groups": None, "error": None}
+
+        def on_progress(phase: str, completed: int, total: int, text: str) -> None:
+            event_queue.put(("progress", phase, completed, total, text))
+
+        def worker() -> None:
+            try:
+                groups = self.labels_checks_service.find_duplicate_images(
+                    task_id,
+                    similarity_threshold,
+                    progress_callback=on_progress,
+                    cancel_event=cancel_event,
+                )
+                event_queue.put(("done", groups))
+            except InterruptedError:
+                event_queue.put(("cancelled",))
+            except Exception as error:
+                event_queue.put(("error", error))
+
+        phase_labels = {
+            "model": "Ładowanie modelu CLIP",
+            "embeddings": "Generowanie embeddingów obrazów",
+            "similarities": "Porównywanie embeddingów",
+            "groups": "Przygotowywanie grup duplikatów",
+        }
+
+        def poll_queue() -> None:
+            while True:
+                try:
+                    event = event_queue.get_nowait()
+                except Empty:
+                    break
+                if event[0] == "progress":
+                    _, phase, completed, total, text = event
+                    indeterminate = phase == "model"
+                    progress_dialog.set_indeterminate(indeterminate)
+                    progress_dialog.status_var.set(phase_labels.get(str(phase), str(phase)))
+                    progress_dialog.details_var.set(str(text))
+                    if not indeterminate:
+                        safe_total = max(1, int(total))
+                        progress_dialog.progress.configure(maximum=safe_total, value=min(int(completed), safe_total))
+                        progress_dialog.counter_var.set(f"{int(completed)} / {int(total)}")
+                    progress_dialog._refresh()
+                elif event[0] == "done":
+                    state["done"] = True
+                    state["groups"] = event[1]
+                elif event[0] == "error":
+                    state["done"] = True
+                    state["error"] = event[1]
+                elif event[0] == "cancelled":
+                    state["done"] = True
+                    state["cancelled"] = True
+            if bool(state["done"]):
+                if progress_dialog.winfo_exists():
+                    progress_dialog.close()
+                return
+            if progress_dialog.winfo_exists():
+                self.view.after(75, poll_queue)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.view.after(0, poll_queue)
+        progress_dialog.wait_window(progress_dialog)
+        if bool(state.get("cancelled")):
+            return
+        if state["error"] is not None:
+            messagebox.showerror("Wyszukiwanie duplikatów", str(state["error"]), parent=self.view)
+            return
+        groups = state["groups"] if isinstance(state["groups"], list) else []
+        self.view.show_duplicate_results(workspace, groups, similarity_threshold)
+
+    def delete_checked_image(
+        self,
+        task_id: int,
+        image_id: int,
+        image_path: str,
+        similarity_threshold: float,
+    ) -> None:
+        if not messagebox.askyesno(
+            "Usuwanie obrazu z taska",
+            f"Usunąć '{Path(image_path).name}' z taska i jego adnotacji?\n\nPlik źródłowy pozostanie na dysku.",
+            parent=self.view,
+        ):
+            return
+        self.service.delete_image(image_id)
+        self._invalidate_task_workspace_cache()
+        self.find_task_duplicates(task_id, similarity_threshold)
+
+    def delete_duplicates_in_group(
+        self,
+        task_id: int,
+        groups: list[list[dict[str, object]]],
+        group_index: int,
+        similarity_threshold: float,
+    ) -> None:
+        if not 0 <= group_index < len(groups):
+            return
+        group = groups[group_index]
+        image_ids = [int(item["image_id"]) for item in group if "image_id" in item]
+        if len(image_ids) < 2:
+            messagebox.showinfo("Usuwanie duplikatów", "Ta grupa nie zawiera duplikatów do usunięcia.", parent=self.view)
+            return
+        retained_image_name = Path(str(group[0].get("path", "obrazu"))).name
+        deleted_count = len(image_ids) - 1
+        if not messagebox.askyesno(
+            "Usuwanie duplikatów z grupy",
+            f"Pozostawić '{retained_image_name}' i usunąć pozostałe obrazy z taska wraz z ich adnotacjami?\n\n"
+            f"Do usunięcia: {deleted_count}. Pliki źródłowe pozostaną na dysku.",
+            parent=self.view,
+        ):
+            return
+        for image_id in image_ids[1:]:
+            self.service.delete_image(image_id)
+        self._invalidate_task_workspace_cache()
+        workspace = self.service.get_task_workspace(task_id)
+        remaining_groups = [group for index, group in enumerate(groups) if index != group_index]
+        self.view.show_duplicate_results(workspace, remaining_groups, similarity_threshold)
+
+    def delete_duplicates_in_all_groups(
+        self,
+        task_id: int,
+        groups: list[list[dict[str, object]]],
+        similarity_threshold: float,
+    ) -> None:
+        image_ids = [
+            int(item["image_id"])
+            for group in groups
+            for item in group[1:]
+            if "image_id" in item
+        ]
+        if not image_ids:
+            messagebox.showinfo("Usuwanie duplikatów", "Nie ma duplikatów do usunięcia.", parent=self.view)
+            return
+        if not messagebox.askyesno(
+            "Usuwanie duplikatów ze wszystkich grup",
+            f"Pozostawić po jednym obrazie w każdej z {len(groups)} grup i usunąć pozostałe obrazy z taska wraz z ich adnotacjami?\n\n"
+            f"Do usunięcia: {len(image_ids)}. Pliki źródłowe pozostaną na dysku.",
+            parent=self.view,
+        ):
+            return
+        for image_id in image_ids:
+            self.service.delete_image(image_id)
+        self._invalidate_task_workspace_cache()
+        workspace = self.service.get_task_workspace(task_id)
+        self.view.show_duplicate_results(workspace, [], similarity_threshold)
+
+    def run_task_model_loop(self, task_id: int) -> None:
+        cuda_available, cuda_name = self.labels_checks_service.get_compute_device_info()
+        dialog = ModelLoopDialog(self.view, cuda_available, cuda_name)
+        payload = dialog.show()
+        if not payload:
+            return
+
+        workspace = self.service.get_task_workspace(task_id)
+        progress_dialog = TrainingProgressDialog(self.view, "Model in the loop - podgląd treningu")
+        progress_dialog.append_log("Przygotowanie zbioru YOLO i modelu nano.")
+        progress_dialog.append_log(f"Wybrane urządzenie: {payload['device']}.")
+        event_queue: Queue = Queue()
+        state: dict[str, object] = {"done": False, "results": None, "error": None}
+
+        def on_progress(phase: str, completed: int, total: int, text: str) -> None:
+            event_queue.put(("progress", phase, completed, total, text))
+
+        def worker() -> None:
+            try:
+                results = self.labels_checks_service.run_model_in_loop(
+                    task_id=task_id,
+                    stage_one_epochs=int(payload["stage_one_epochs"]),
+                    discard_percent=float(payload["discard_percent"]),
+                    stage_two_epochs=int(payload["stage_two_epochs"]),
+                    device=str(payload["device"]),
+                    progress_callback=on_progress,
+                )
+                event_queue.put(("done", results))
+            except Exception as error:
+                event_queue.put(("error", error))
+
+        phase_labels = {
+            "stage1": "Etap 1: trening całego zbioru",
+            "score1": "Etap 1: obliczanie błędów",
+            "stage2": "Etap 2: dotrenowanie po odrzuceniu próbek",
+            "score2": "Etap 2: końcowa weryfikacja całego zbioru",
+        }
+
+        def poll_queue() -> None:
+            while True:
+                try:
+                    event = event_queue.get_nowait()
+                except Empty:
+                    break
+                if event[0] == "progress":
+                    _, phase, completed, total, text = event
+                    progress_dialog.update_training(
+                        phase_labels.get(str(phase), str(phase)),
+                        int(completed),
+                        int(total),
+                        str(text),
+                    )
+                elif event[0] == "done":
+                    state["done"] = True
+                    state["results"] = event[1]
+                elif event[0] == "error":
+                    state["done"] = True
+                    state["error"] = event[1]
+
+            if bool(state["done"]):
+                if progress_dialog.winfo_exists():
+                    progress_dialog.close()
+                return
+            if progress_dialog.winfo_exists():
+                self.view.after(100, poll_queue)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.view.after(0, poll_queue)
+        progress_dialog.wait_window(progress_dialog)
+        if state["error"] is not None:
+            messagebox.showerror("Model in the loop", str(state["error"]), parent=self.view)
+            return
+        results = state["results"] if isinstance(state["results"], list) else []
+        self._model_loop_results_task_id = task_id
+        self._model_loop_results = list(results)
+        self._model_loop_results_page = 0
+        self.view.show_model_loop_results(workspace, results)
+
+    def open_yolo_training_dialog(self) -> None:
+        project_id = self.current_project_id or self.view.get_selected_project_id()
+        if project_id is None:
+            messagebox.showinfo("Trenowanie YOLO", "Najpierw wybierz projekt.", parent=self.view)
+            return
+        try:
+            project = self.service.get_project(project_id)
+            tasks = self.service.list_tasks(project_id)
+        except ValueError as error:
+            messagebox.showerror("Trenowanie YOLO", str(error), parent=self.view)
+            return
+        if not tasks:
+            messagebox.showinfo("Trenowanie YOLO", "Wybrany projekt nie ma tasków.", parent=self.view)
+            return
+        labels = self.repository.list_label_templates(project_id)
+        label_types = {label.label_type for label in labels}
+        if label_types <= {"Bounding box"}:
+            default_model = "yolo26n.pt"
+        elif label_types <= {"Polygon", "Segmentacja (maska)"}:
+            default_model = "yolo11n-seg.pt"
+        elif label_types <= {"Skeleton", "Point"}:
+            default_model = "yolo11n-pose.pt"
+        else:
+            messagebox.showinfo(
+                "Trenowanie YOLO",
+                "Trening YOLO obsługuje projekty z bboxami, segmentacją albo keypointami.",
+                parent=self.view,
+            )
+            return
+        cuda_available, cuda_name = self.labels_checks_service.get_compute_device_info()
+        payload = YoloTrainingDialog(self.view, project.name, tasks, default_model, cuda_available, cuda_name).show()
+        if not payload:
+            return
+
+        progress_dialog = TrainingProgressDialog(self.view, "Trenowanie YOLO")
+        progress_dialog.append_log(f"Projekt: {project.name}. Taski: {len(payload['task_ids'])}.")
+        event_queue: Queue = Queue()
+        state: dict[str, object] = {"done": False, "weights": None, "error": None}
+
+        def on_progress(phase: str, completed: int, total: int, text: str) -> None:
+            event_queue.put(("progress", phase, completed, total, text))
+
+        def worker() -> None:
+            try:
+                weights = self.labels_checks_service.train_yolo(
+                    project_id,
+                    [int(task_id) for task_id in payload["task_ids"]],
+                    str(payload["model_path"]),
+                    int(payload["epochs"]),
+                    int(payload["image_size"]),
+                    str(payload["device"]),
+                    progress_callback=on_progress,
+                )
+                event_queue.put(("done", weights))
+            except Exception as error:
+                event_queue.put(("error", error))
+
+        phase_labels = {"dataset": "Przygotowanie datasetu", "training": "Trening modelu"}
+
+        def poll_queue() -> None:
+            while True:
+                try:
+                    event = event_queue.get_nowait()
+                except Empty:
+                    break
+                if event[0] == "progress":
+                    _, phase, completed, total, text = event
+                    progress_dialog.update_training(phase_labels.get(str(phase), str(phase)), int(completed), int(total), str(text))
+                elif event[0] == "done":
+                    state["done"] = True
+                    state["weights"] = event[1]
+                elif event[0] == "error":
+                    state["done"] = True
+                    state["error"] = event[1]
+            if bool(state["done"]):
+                if progress_dialog.winfo_exists():
+                    progress_dialog.close()
+                return
+            if progress_dialog.winfo_exists():
+                self.view.after(100, poll_queue)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.view.after(0, poll_queue)
+        progress_dialog.wait_window(progress_dialog)
+        if state["error"] is not None:
+            messagebox.showerror("Trenowanie YOLO", str(state["error"]), parent=self.view)
+            return
+        messagebox.showinfo("Trenowanie YOLO", f"Trening zakończony. Wagi modelu:\n{state['weights']}", parent=self.view)
+
+    def open_checked_image(
+        self,
+        task_id: int,
+        image_id: int,
+        image_order: list[int] | None = None,
+        result_page: int = 0,
+    ) -> None:
+        if image_order:
+            self._model_loop_results_page = max(0, int(result_page))
+        self._task_image_order = list(image_order) if image_order else None
+        self.current_task_id = task_id
+        self._task_workspace_cache = self.service.get_task_workspace(task_id)
+        workspace = self._apply_task_image_order(self._task_workspace_cache)
+        image_index = next((index for index, image in enumerate(workspace["images"]) if image.id == image_id), None)
+        if image_index is None:
+            messagebox.showerror("Weryfikacja", "Nie znaleziono wybranego obrazu.", parent=self.view)
+            return
+        self.current_page = "task"
+        self.current_task_id = task_id
+        self.current_project_id = workspace["project"].id
+        self.current_image_index = image_index
+        self.view.show_task_page(workspace, self.current_image_index)
+
+    def return_to_model_loop_results(self, task_id: int) -> None:
+        if self._model_loop_results_task_id != task_id:
+            self.open_labels_checks_task(task_id)
+            return
+        try:
+            workspace = self.service.get_task_workspace(task_id)
+        except ValueError as error:
+            messagebox.showerror("Weryfikacja", str(error), parent=self.view)
+            return
+        self.current_page = "labels-checks"
+        self.current_project_id = workspace["project"].id
+        self.current_task_id = task_id
+        self.current_image_index = 0
+        self._task_image_order = None
+        self._task_workspace_cache = workspace
+        active_image_ids = {image.id for image in workspace["images"]}
+        self._model_loop_results = [
+            item
+            for item in self._model_loop_results
+            if int(item["image_id"]) in active_image_ids
+        ]
+        self.view.show_model_loop_results(
+            workspace,
+            self._model_loop_results,
+            initial_page=self._model_loop_results_page,
+        )
 
     def show_info_page(self) -> None:
         self.current_page = "info"
@@ -780,7 +1275,15 @@ class AppController:
         ):
             return
 
-        self.service.delete_project(project_id)
+        error = self._run_background_action_with_progress(
+            "Usuwanie projektu",
+            f"Usuwanie projektu '{project.name}'...",
+            lambda: self.service.delete_project(project_id),
+        )
+        if error is not None:
+            messagebox.showerror("Usuwanie projektu", str(error), parent=self.view)
+            return
+
         self.current_project_id = None
         self.current_task_id = None
         self.current_image_index = 0
@@ -800,22 +1303,43 @@ class AppController:
             )
             return
 
-        dialog = MergeDialog(
-            self.view,
-            title="Merge Tasks",
-            source_label="Task zrodlowy",
-            target_label="Task docelowy",
-            options=[(item.id, item.name) for item in tasks],
-        )
+        dialog = MergeTasksDialog(self.view, options=[(item.id, item.name) for item in tasks])
         payload = dialog.show()
         if not payload:
             return
 
+        source_ids = [int(source_id) for source_id in payload.get("source_ids", [])]
+        target_id = int(payload["target_id"])
+        delete_sources = bool(payload.get("delete_sources", False))
+
+        merged_count = 0
         try:
-            self.service.merge_tasks(payload["source_id"], payload["target_id"])
+            for source_id in source_ids:
+                self.service.merge_tasks(source_id, target_id)
+                merged_count += 1
         except ValueError as error:
-            messagebox.showerror("Scalanie taskow", str(error), parent=self.view)
+            messagebox.showerror(
+                "Scalanie taskow",
+                f"Scalanie przerwane. Scalone taski: {merged_count}/{len(source_ids)}.\n\n{error}",
+                parent=self.view,
+            )
+            self.open_project(self.current_project_id)
             return
+
+        deleted_count = 0
+        if delete_sources:
+            for source_id in source_ids:
+                try:
+                    self.service.delete_task(source_id)
+                    deleted_count += 1
+                except ValueError:
+                    continue
+
+        summary = f"Scalono {merged_count} taskow do wybranego taska."
+        if delete_sources:
+            summary += f"\nUsunieto taski zrodlowe: {deleted_count}."
+
+        messagebox.showinfo("Scalanie taskow", summary, parent=self.view)
 
         self.open_project(self.current_project_id)
 
@@ -842,13 +1366,23 @@ class AppController:
         ):
             return
 
-        self.service.delete_task(task_id)
+        error = self._run_background_action_with_progress(
+            "Usuwanie taska",
+            f"Usuwanie taska '{task.name}'...",
+            lambda: self.service.delete_task(task_id),
+        )
+        if error is not None:
+            messagebox.showerror("Usuwanie taska", str(error), parent=self.view)
+            return
+
         self.current_task_id = None
         self.current_image_index = 0
         self._invalidate_task_workspace_cache()
         self.open_project(self.current_project_id)
 
-    def open_task(self, task_id: int) -> None:
+    def open_task(self, task_id: int, preserve_image_order: bool = False) -> None:
+        if not preserve_image_order:
+            self._task_image_order = None
         try:
             workspace = self._get_task_workspace(task_id, force_reload=self.current_task_id != task_id)
         except ValueError as error:
@@ -939,27 +1473,33 @@ class AppController:
 
         label_id = int(combo_value.split("|", maxsplit=1)[0])
         current_image = images[self.current_image_index]
-        previous_image = images[self.current_image_index - 1]
-        previous_annotations = workspace["annotations"].get(previous_image.id, [])
-        source_annotation = next(
-            (annotation for annotation in previous_annotations if annotation.label_template_id == label_id),
-            None,
-        )
-        if source_annotation is None:
+        source_annotations = []
+        for previous_index in range(self.current_image_index - 1, -1, -1):
+            previous_image = images[previous_index]
+            source_annotations = [
+                annotation
+                for annotation in workspace["annotations"].get(previous_image.id, [])
+                if annotation.label_template_id == label_id
+            ]
+            if source_annotations:
+                break
+
+        if not source_annotations:
             messagebox.showinfo(
                 "Adnotacje",
-                "Na poprzednim zdjeciu nie ma annotacji dla wybranej etykiety.",
+                "Na wczesniejszych zdjeciach nie ma annotacji dla wybranej etykiety.",
                 parent=self.view,
             )
             return
 
         try:
-            self.service.add_annotation(
-                current_image.id,
-                label_id,
-                source_annotation.note or "",
-                source_annotation.annotation_definition,
-            )
+            for source_annotation in source_annotations:
+                self.service.add_annotation(
+                    current_image.id,
+                    label_id,
+                    source_annotation.note or "",
+                    source_annotation.annotation_definition,
+                )
         except ValueError as error:
             messagebox.showerror("Adnotacje", str(error), parent=self.view)
             return
@@ -985,10 +1525,43 @@ class AppController:
         workspace = self._get_task_workspace(self.current_task_id, force_reload=True)
         self.view.refresh_task_page(workspace, self.current_image_index)
 
+    def update_annotations(self, updates: list[tuple[int, dict[str, object]]]) -> None:
+        if self.current_task_id is None:
+            return
+        try:
+            self.service.update_annotations(updates)
+        except ValueError as error:
+            messagebox.showerror("Adnotacje", str(error), parent=self.view)
+        workspace = self._get_task_workspace(self.current_task_id, force_reload=True)
+        self.view.refresh_task_page(workspace, self.current_image_index)
+
     def delete_annotation(self, annotation_id: int) -> None:
         if self.current_task_id is None:
             return
         self.service.delete_annotation(annotation_id)
+        workspace = self._get_task_workspace(self.current_task_id, force_reload=True)
+        self.view.refresh_task_page(workspace, self.current_image_index)
+
+    def clear_current_image_annotations(self) -> None:
+        if self.current_task_id is None:
+            return
+        workspace = self._get_task_workspace(self.current_task_id)
+        images = workspace["images"]
+        if not images:
+            return
+
+        image = images[self.current_image_index]
+        annotations = workspace["annotations"].get(image.id, [])
+        if not annotations:
+            return
+        if not messagebox.askyesno(
+            "Usuwanie etykiet",
+            f"Usunac wszystkie etykiety z aktualnego zdjecia ({len(annotations)})?",
+            parent=self.view,
+        ):
+            return
+
+        self.service.delete_image_annotations(image.id)
         workspace = self._get_task_workspace(self.current_task_id, force_reload=True)
         self.view.refresh_task_page(workspace, self.current_image_index)
 

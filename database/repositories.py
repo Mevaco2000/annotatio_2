@@ -381,6 +381,26 @@ class AppRepository:
             )
             self._touch_from_image(connection, row["image_id"])
 
+    def update_annotation_definitions(self, updates: list[tuple[int, dict[str, object]]]) -> None:
+        if not updates:
+            return
+        with self.database.connect() as connection:
+            image_ids: set[int] = set()
+            for annotation_id, annotation_definition in updates:
+                row = connection.execute(
+                    "SELECT image_id FROM annotations WHERE id = ?",
+                    (annotation_id,),
+                ).fetchone()
+                if row is None:
+                    continue
+                connection.execute(
+                    "UPDATE annotations SET annotation_definition_json = ? WHERE id = ?",
+                    (json.dumps(annotation_definition, ensure_ascii=False), annotation_id),
+                )
+                image_ids.add(int(row["image_id"]))
+            for image_id in image_ids:
+                self._touch_from_image(connection, image_id)
+
     def toggle_annotation_visibility(self, annotation_id: int) -> None:
         with self.database.connect() as connection:
             row = connection.execute(
@@ -405,6 +425,11 @@ class AppRepository:
                 return
             connection.execute("DELETE FROM annotations WHERE id = ?", (annotation_id,))
             self._touch_from_image(connection, row["image_id"])
+
+    def delete_image_annotations(self, image_id: int) -> None:
+        with self.database.connect() as connection:
+            connection.execute("DELETE FROM annotations WHERE image_id = ?", (image_id,))
+            self._touch_from_image(connection, image_id)
 
     def delete_image(self, image_id: int) -> None:
         timestamp = self._now()

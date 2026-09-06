@@ -7,6 +7,11 @@ from tkinter import filedialog, messagebox, ttk
 from model.services import AppService
 
 try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
     from PIL import Image, ImageOps, ImageTk
 except ImportError:
     Image = None
@@ -28,16 +33,62 @@ def center_window_on_screen(window: tk.Toplevel) -> None:
         return
 
 
+def bind_dialog_to_parent_window(dialog: tk.Toplevel, parent: tk.Misc) -> None:
+    hidden_with_parent = False
+
+    def hide_with_parent(_event=None) -> None:
+        nonlocal hidden_with_parent
+        try:
+            if dialog.winfo_exists() and dialog.state() != "withdrawn":
+                hidden_with_parent = True
+                dialog.withdraw()
+        except tk.TclError:
+            return
+
+    def restore_with_parent(_event=None) -> None:
+        nonlocal hidden_with_parent
+        if not hidden_with_parent:
+            return
+        try:
+            if dialog.winfo_exists():
+                hidden_with_parent = False
+                dialog.deiconify()
+                dialog.lift()
+        except tk.TclError:
+            return
+
+    unmap_binding = parent.bind("<Unmap>", hide_with_parent, add="+")
+    map_binding = parent.bind("<Map>", restore_with_parent, add="+")
+
+    def remove_parent_bindings(_event=None) -> None:
+        try:
+            if unmap_binding:
+                parent.unbind("<Unmap>", unmap_binding)
+            if map_binding:
+                parent.unbind("<Map>", map_binding)
+        except tk.TclError:
+            return
+
+    dialog.bind("<Destroy>", remove_parent_bindings, add="+")
+
+
 class BaseDialog(tk.Toplevel):
     def __init__(self, parent: tk.Misc, title: str) -> None:
         super().__init__(parent)
         self.title(title)
         self.transient(parent)
+        self.attributes("-topmost", True)
         self.grab_set()
         self.resizable(False, False)
         self.result = None
         self.columnconfigure(0, weight=1)
-        self.after_idle(lambda: center_window_on_screen(self))
+        bind_dialog_to_parent_window(self, parent)
+        self.after_idle(self._show_on_top)
+
+    def _show_on_top(self) -> None:
+        center_window_on_screen(self)
+        self.lift()
+        self.focus_force()
 
     def show(self):
         self.wait_window(self)
@@ -528,7 +579,7 @@ class MergeProjectsDialog(BaseDialog):
         list_wrap.columnconfigure(0, weight=1)
         list_wrap.rowconfigure(0, weight=1)
 
-        self.sources_list = tk.Listbox(list_wrap, selectmode=tk.MULTIPLE, height=10, exportselection=False)
+        self.sources_list = tk.Listbox(list_wrap, selectmode=tk.EXTENDED, height=10, exportselection=False)
         self.sources_list.grid(row=0, column=0, sticky="nsew")
         for _, label in self.options:
             self.sources_list.insert(tk.END, label)
@@ -587,6 +638,106 @@ class MergeProjectsDialog(BaseDialog):
             messagebox.showwarning(
                 "Scalanie projektow",
                 "Lista projektow zrodlowych po odfiltrowaniu projektu docelowego jest pusta.",
+                parent=self,
+            )
+            return
+
+        self.result = {
+            "target_id": target_id,
+            "source_ids": source_ids,
+            "delete_sources": bool(self.delete_sources_var.get()),
+        }
+        self.destroy()
+
+
+class MergeTasksDialog(BaseDialog):
+    def __init__(self, parent: tk.Misc, options: list[tuple[int, str]]) -> None:
+        super().__init__(parent, "Scal taski")
+        self.options = options
+        self.target_var = tk.StringVar(value=options[0][1] if options else "")
+        self.delete_sources_var = tk.BooleanVar(value=False)
+        self._build()
+
+    def _build(self) -> None:
+        body = ttk.Frame(self, padding=16)
+        body.grid(sticky="nsew")
+        body.columnconfigure(0, weight=1)
+
+        ttk.Label(body, text="Task docelowy").grid(row=0, column=0, sticky="w")
+        self.target_combo = ttk.Combobox(
+            body,
+            textvariable=self.target_var,
+            values=[label for _, label in self.options],
+            state="readonly",
+            width=42,
+        )
+        self.target_combo.grid(row=1, column=0, sticky="ew", pady=(4, 12))
+
+        ttk.Label(body, text="Taski zrodlowe do scalenia (mozesz wybrac wiele)").grid(row=2, column=0, sticky="w")
+        list_wrap = ttk.Frame(body)
+        list_wrap.grid(row=3, column=0, sticky="nsew", pady=(4, 0))
+        list_wrap.columnconfigure(0, weight=1)
+        list_wrap.rowconfigure(0, weight=1)
+
+        self.sources_list = tk.Listbox(list_wrap, selectmode=tk.EXTENDED, height=10, exportselection=False)
+        self.sources_list.grid(row=0, column=0, sticky="nsew")
+        for _, label in self.options:
+            self.sources_list.insert(tk.END, label)
+
+        scrollbar = ttk.Scrollbar(list_wrap, orient="vertical", command=self.sources_list.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.sources_list.configure(yscrollcommand=scrollbar.set)
+
+        quick_actions = ttk.Frame(body)
+        quick_actions.grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(quick_actions, text="Wybierz wszystkie", command=self._select_all_sources).pack(side="left")
+        ttk.Button(quick_actions, text="Wyczysc wybor", command=self._clear_sources).pack(side="left", padx=(8, 0))
+
+        ttk.Checkbutton(
+            body,
+            text="Usun taski zrodlowe po udanym scaleniu",
+            variable=self.delete_sources_var,
+        ).grid(row=5, column=0, sticky="w", pady=(10, 0))
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=6, column=0, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Anuluj", command=self.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text="Scal", command=self._save).pack(side="right")
+
+    def _select_all_sources(self) -> None:
+        self.sources_list.selection_set(0, tk.END)
+
+    def _clear_sources(self) -> None:
+        self.sources_list.selection_clear(0, tk.END)
+
+    def _save(self) -> None:
+        target_label = self.target_var.get().strip()
+        if not target_label:
+            messagebox.showwarning("Scalanie taskow", "Wybierz task docelowy.", parent=self)
+            return
+
+        selected_indexes = list(self.sources_list.curselection())
+        if not selected_indexes:
+            messagebox.showwarning("Scalanie taskow", "Wybierz przynajmniej jeden task zrodlowy.", parent=self)
+            return
+
+        options_by_label = {label: item_id for item_id, label in self.options}
+        target_id = options_by_label.get(target_label)
+        if target_id is None:
+            messagebox.showwarning("Scalanie taskow", "Nie znaleziono wybranego taska docelowego.", parent=self)
+            return
+
+        source_ids: list[int] = []
+        for index in selected_indexes:
+            source_label = self.sources_list.get(index)
+            source_id = options_by_label.get(source_label)
+            if source_id is not None and source_id != target_id:
+                source_ids.append(source_id)
+
+        if not source_ids:
+            messagebox.showwarning(
+                "Scalanie taskow",
+                "Lista taskow zrodlowych po odfiltrowaniu taska docelowego jest pusta.",
                 parent=self,
             )
             return
@@ -867,8 +1018,18 @@ class CreateProjectDialog(BaseDialog):
 
     def destroy(self) -> None:
         self._unbind_scroll_events(None)
+        self._release_preview_photo()
         self._scroll_canvas = None
         super().destroy()
+
+    def _release_preview_photo(self) -> None:
+        if self._preview_photo is None:
+            return
+        try:
+            self.tk.call("image", "delete", str(self._preview_photo))
+        except tk.TclError:
+            pass
+        self._preview_photo = None
 
     def _bind_scroll_events(self, _event: tk.Event) -> None:
         self.bind_all("<MouseWheel>", self._on_mousewheel)
@@ -941,7 +1102,7 @@ class CreateProjectDialog(BaseDialog):
 
     def _refresh_preview_canvas(self) -> None:
         self.preview_canvas.delete("all")
-        self._preview_photo = None
+        self._release_preview_photo()
         self._preview_box = None
 
         preview_path = self.label_preview_var.get().strip()
@@ -978,8 +1139,8 @@ class CreateProjectDialog(BaseDialog):
             return
 
         try:
-            image = Image.open(image_file)
-            image = ImageOps.contain(image, self.PREVIEW_CANVAS_SIZE)
+            with Image.open(image_file) as source_image:
+                image = ImageOps.contain(source_image.convert("RGB"), self.PREVIEW_CANVAS_SIZE)
         except OSError:
             self.preview_canvas.create_text(
                 self.PREVIEW_CANVAS_SIZE[0] / 2,
@@ -1377,10 +1538,13 @@ class BatchProgressDialog(tk.Toplevel):
         super().__init__(parent)
         self.title(title)
         self.transient(parent)
-        self.grab_set()
-        self.resizable(False, False)
-        self.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.attributes("-topmost", True)
+        self.resizable(True, False)
+        self.protocol("WM_DELETE_WINDOW", self._handle_close)
         self.columnconfigure(0, weight=1)
+        self._cancel_callback = None
+        self._cancel_requested = False
+        bind_dialog_to_parent_window(self, parent)
 
         self.total_steps = max(1, int(total_steps))
         self.status_var = tk.StringVar(value="Przygotowanie autolabelingu...")
@@ -1396,6 +1560,7 @@ class BatchProgressDialog(tk.Toplevel):
         self.progress.grid(row=1, column=0, sticky="ew", pady=(12, 8))
         ttk.Label(body, textvariable=self.counter_var).grid(row=2, column=0, sticky="w")
         ttk.Label(body, textvariable=self.details_var, justify="left", wraplength=420).grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.cancel_button = ttk.Button(body, text="Anuluj", command=self._request_cancel)
 
         self.after_idle(lambda: center_window_on_screen(self))
         self._refresh()
@@ -1417,6 +1582,25 @@ class BatchProgressDialog(tk.Toplevel):
         self.details_var.set(f"Dodane annotacje lacznie: {total_annotations}")
         self._refresh()
 
+    def enable_cancel(self, callback) -> None:
+        self._cancel_callback = callback
+        self.cancel_button.grid(row=4, column=0, sticky="e", pady=(12, 0))
+
+    def _request_cancel(self) -> None:
+        if self._cancel_callback is None or self._cancel_requested:
+            return
+        self._cancel_requested = True
+        self.cancel_button.state(["disabled"])
+        self.status_var.set("Anulowanie...")
+        self.details_var.set("Kończenie bieżącego kroku obliczeń.")
+        self._cancel_callback()
+
+    def _handle_close(self) -> None:
+        if self._cancel_callback is not None:
+            self._request_cancel()
+        else:
+            self.iconify()
+
     def _refresh(self) -> None:
         self.update_idletasks()
         self.update()
@@ -1424,7 +1608,194 @@ class BatchProgressDialog(tk.Toplevel):
     def close(self) -> None:
         if self.winfo_exists():
             self.progress.stop()
-            self.grab_release()
+            self.destroy()
+
+
+class ModelLoopDialog(BaseDialog):
+    def __init__(self, parent: tk.Misc, cuda_available: bool, cuda_name: str = "") -> None:
+        super().__init__(parent, "Model in the loop")
+        self.stage_one_epochs_var = tk.IntVar(value=20)
+        self.discard_percent_var = tk.DoubleVar(value=10.0)
+        self.stage_two_epochs_var = tk.IntVar(value=10)
+        self.device_options = ["Auto", "CPU"]
+        if cuda_available:
+            self.device_options.append(f"CUDA: {cuda_name or 'GPU 0'}")
+        self.device_var = tk.StringVar(value="Auto")
+        self._build()
+
+    def _build(self) -> None:
+        body = ttk.Frame(self, padding=18)
+        body.grid(sticky="nsew")
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="Epoki etapu 1").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Spinbox(body, from_=1, to=10000, textvariable=self.stage_one_epochs_var, width=10).grid(row=0, column=1, sticky="e", pady=4)
+        ttk.Label(body, text="Odrzucane próbki z największym błędem (%)").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Spinbox(body, from_=0, to=99, increment=1, textvariable=self.discard_percent_var, width=10).grid(row=1, column=1, sticky="e", pady=4)
+        ttk.Label(body, text="Epoki etapu 2").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Spinbox(body, from_=1, to=10000, textvariable=self.stage_two_epochs_var, width=10).grid(row=2, column=1, sticky="e", pady=4)
+        ttk.Label(body, text="Urządzenie treningowe").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            body,
+            textvariable=self.device_var,
+            values=self.device_options,
+            state="readonly",
+            width=28,
+        ).grid(row=3, column=1, sticky="e", pady=4)
+        if not self.device_options[-1].startswith("CUDA"):
+            ttk.Label(
+                body,
+                text="CUDA niedostępna w bieżącym interpreterze PyTorch.",
+                foreground="#b45309",
+            ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        actions = ttk.Frame(body)
+        actions.grid(row=5, column=0, columnspan=2, sticky="e", pady=(16, 0))
+        ttk.Button(actions, text="Anuluj", command=self._close).pack(side="right", padx=(8, 0))
+        ttk.Button(actions, text="Uruchom", command=self._save).pack(side="right")
+
+    def _save(self) -> None:
+        try:
+            stage_one_epochs = int(self.stage_one_epochs_var.get())
+            stage_two_epochs = int(self.stage_two_epochs_var.get())
+            discard_percent = float(self.discard_percent_var.get())
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("Model in the loop", "Wprowadź poprawne wartości liczbowe.", parent=self)
+            return
+        if stage_one_epochs < 1 or stage_two_epochs < 1 or not 0 <= discard_percent < 100:
+            messagebox.showwarning(
+                "Model in the loop",
+                "Epoki muszą być dodatnie, a procent odrzucenia musi być w zakresie 0-99.",
+                parent=self,
+            )
+            return
+        self.result = {
+            "stage_one_epochs": stage_one_epochs,
+            "discard_percent": discard_percent,
+            "stage_two_epochs": stage_two_epochs,
+            "device": "0" if self.device_var.get().startswith("CUDA") else ("cpu" if self.device_var.get() == "CPU" else "auto"),
+        }
+        self.destroy()
+
+
+class YoloTrainingDialog(BaseDialog):
+    def __init__(self, parent: tk.Misc, project_name: str, tasks, default_model: str, cuda_available: bool, cuda_name: str = "") -> None:
+        super().__init__(parent, "Trenowanie YOLO")
+        self.project_name = project_name
+        self.tasks = list(tasks)
+        self.task_vars = {task.id: tk.BooleanVar(value=True) for task in self.tasks}
+        self.model_path_var = tk.StringVar(value=default_model)
+        self.epochs_var = tk.IntVar(value=100)
+        self.image_size_var = tk.IntVar(value=640)
+        self.device_options = ["Auto", "CPU"]
+        if cuda_available:
+            self.device_options.append(f"CUDA: {cuda_name or 'GPU 0'}")
+        self.device_var = tk.StringVar(value="Auto")
+        self._build()
+
+    def _build(self) -> None:
+        body = ttk.Frame(self, padding=18)
+        body.grid(sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        ttk.Label(body, text=f"Projekt: {self.project_name}", style="SubHeader.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(body, text="Taski użyte do treningu").grid(row=1, column=0, columnspan=2, sticky="w", pady=(14, 4))
+        task_list = ttk.Frame(body)
+        task_list.grid(row=2, column=0, columnspan=2, sticky="ew")
+        for index, task in enumerate(self.tasks):
+            ttk.Checkbutton(
+                task_list,
+                text=f"{task.name}  |  obrazy: {task.image_count}  |  adnotacje: {task.annotation_count}",
+                variable=self.task_vars[task.id],
+            ).grid(row=index, column=0, sticky="w", pady=2)
+
+        ttk.Label(body, text="Wagi startowe YOLO").grid(row=3, column=0, sticky="w", pady=(14, 0))
+        ttk.Entry(body, textvariable=self.model_path_var, width=42).grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        ttk.Button(body, text="Wybierz plik", command=self._browse_model).grid(row=4, column=1, padx=(8, 0))
+        ttk.Label(body, text="Liczba epok").grid(row=5, column=0, sticky="w", pady=(12, 0))
+        ttk.Spinbox(body, from_=1, to=10000, textvariable=self.epochs_var, width=10).grid(row=6, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(body, text="Rozmiar obrazu").grid(row=5, column=1, sticky="w", pady=(12, 0))
+        ttk.Spinbox(body, from_=32, to=2048, increment=32, textvariable=self.image_size_var, width=10).grid(row=6, column=1, sticky="w", pady=(4, 0))
+        ttk.Label(body, text="Urządzenie").grid(row=7, column=0, sticky="w", pady=(12, 0))
+        ttk.Combobox(body, textvariable=self.device_var, values=self.device_options, state="readonly", width=28).grid(
+            row=8, column=0, columnspan=2, sticky="ew", pady=(4, 0)
+        )
+        actions = ttk.Frame(body)
+        actions.grid(row=9, column=0, columnspan=2, sticky="e", pady=(18, 0))
+        ttk.Button(actions, text="Anuluj", command=self._close).pack(side="right", padx=(8, 0))
+        ttk.Button(actions, text="Trenuj", command=self._save).pack(side="right")
+
+    def _browse_model(self) -> None:
+        selected = filedialog.askopenfilename(parent=self, title="Wybierz wagi YOLO", filetypes=[("Wagi YOLO", "*.pt"), ("Wszystkie", "*.*")])
+        if selected:
+            self.model_path_var.set(selected)
+
+    def _save(self) -> None:
+        task_ids = [task_id for task_id, variable in self.task_vars.items() if variable.get()]
+        model_path = self.model_path_var.get().strip()
+        if not task_ids or not model_path:
+            messagebox.showwarning("Trenowanie YOLO", "Wybierz co najmniej jeden task i wagi startowe.", parent=self)
+            return
+        if self.epochs_var.get() < 1 or self.image_size_var.get() < 32:
+            messagebox.showwarning("Trenowanie YOLO", "Podaj dodatnią liczbę epok i rozmiar obrazu co najmniej 32.", parent=self)
+            return
+        self.result = {
+            "task_ids": task_ids,
+            "model_path": model_path,
+            "epochs": int(self.epochs_var.get()),
+            "image_size": int(self.image_size_var.get()),
+            "device": "0" if self.device_var.get().startswith("CUDA") else ("cpu" if self.device_var.get() == "CPU" else "auto"),
+        }
+        self.destroy()
+
+
+class TrainingProgressDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, title: str) -> None:
+        super().__init__(parent)
+        self.title(title)
+        self.transient(parent)
+        self.attributes("-topmost", True)
+        self.resizable(True, True)
+        self.protocol("WM_DELETE_WINDOW", self.iconify)
+        self.geometry("720x460")
+        self.minsize(560, 360)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        bind_dialog_to_parent_window(self, parent)
+
+        self.phase_var = tk.StringVar(value="Przygotowanie treningu...")
+        self.epoch_var = tk.StringVar(value="Epoka: -")
+        self.metrics_var = tk.StringVar(value="Oczekiwanie na pierwsze metryki.")
+
+        body = ttk.Frame(self, padding=18)
+        body.grid(row=0, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(5, weight=1)
+        ttk.Label(body, textvariable=self.phase_var, style="SubHeader.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(body, textvariable=self.epoch_var).grid(row=1, column=0, sticky="w", pady=(10, 4))
+        self.progress = ttk.Progressbar(body, mode="determinate", maximum=1, value=0)
+        self.progress.grid(row=2, column=0, sticky="ew")
+        ttk.Label(body, textvariable=self.metrics_var, justify="left", wraplength=660).grid(row=3, column=0, sticky="w", pady=(8, 12))
+        ttk.Label(body, text="Dziennik").grid(row=4, column=0, sticky="w")
+        self.log = tk.Text(body, height=12, wrap="word", state="disabled")
+        self.log.grid(row=5, column=0, sticky="nsew", pady=(4, 0))
+
+    def update_training(self, phase: str, completed: int, total: int, text: str) -> None:
+        safe_total = max(1, int(total))
+        safe_completed = max(0, min(int(completed), safe_total))
+        self.phase_var.set(phase)
+        self.epoch_var.set(f"Postęp: {safe_completed} / {safe_total}")
+        self.progress.configure(maximum=safe_total, value=safe_completed)
+        self.metrics_var.set(text)
+        self.append_log(f"{phase}: {text}")
+
+    def append_log(self, text: str) -> None:
+        self.log.configure(state="normal")
+        self.log.insert("end", text.rstrip() + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def close(self) -> None:
+        if self.winfo_exists():
             self.destroy()
 
 
@@ -1631,6 +2002,8 @@ class ModelInferenceDialog(BaseDialog):
 
 
 class CreateTaskDialog(BaseDialog):
+    VIDEO_PREVIEWS_PER_PAGE = 10
+
     IMPORT_SOURCE_OPTIONS = {
         "Folder ze zdjęciami": "folder",
         "Dataset z etykietami": "dataset",
@@ -1675,6 +2048,12 @@ class CreateTaskDialog(BaseDialog):
         if not self.source_paths and self.source_path_var.get().strip() and self._current_import_mode() in {"folder", "video"}:
             self.source_paths = [self.source_path_var.get().strip()]
         self.selection_summary_var = tk.StringVar(value="Nie wybrano jeszcze źródła danych.")
+        self._video_preview_canvas: tk.Canvas | None = None
+        self._video_preview_list_frame: ttk.Frame | None = None
+        self._video_preview_window_id: int | None = None
+        self._video_preview_photos: list[object] = []
+        self._video_preview_page = 0
+        self._video_preview_page_var = tk.StringVar()
         self._build()
 
     def _build(self) -> None:
@@ -1709,6 +2088,43 @@ class CreateTaskDialog(BaseDialog):
         self.images_summary = ttk.Label(container, textvariable=self.selection_summary_var, justify="left", wraplength=320)
         self.images_summary.grid(row=6, column=0, sticky="ew", pady=(12, 0))
 
+        self.video_list_wrap = ttk.LabelFrame(container, text="Wybrane pliki wideo", padding=8)
+        self.video_list_wrap.grid(row=7, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
+        self.video_list_wrap.columnconfigure(0, weight=1)
+        self.video_list_wrap.rowconfigure(0, weight=1)
+
+        self._video_preview_canvas = tk.Canvas(self.video_list_wrap, highlightthickness=0, height=180)
+        self._video_preview_canvas.grid(row=0, column=0, sticky="nsew")
+        video_scrollbar = ttk.Scrollbar(self.video_list_wrap, orient="vertical", command=self._video_preview_canvas.yview)
+        video_scrollbar.grid(row=0, column=1, sticky="ns")
+        self._video_preview_canvas.configure(yscrollcommand=video_scrollbar.set)
+
+        self._video_preview_list_frame = ttk.Frame(self._video_preview_canvas)
+        self._video_preview_window_id = self._video_preview_canvas.create_window(
+            (0, 0),
+            window=self._video_preview_list_frame,
+            anchor="nw",
+        )
+        self._video_preview_list_frame.bind("<Configure>", self._on_video_preview_list_configure)
+        self._video_preview_canvas.bind("<Configure>", self._on_video_preview_canvas_configure)
+
+        video_preview_navigation = ttk.Frame(self.video_list_wrap)
+        video_preview_navigation.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        video_preview_navigation.columnconfigure(1, weight=1)
+        self._video_preview_previous_button = ttk.Button(
+            video_preview_navigation,
+            text="Poprzednie",
+            command=lambda: self._change_video_preview_page(-1),
+        )
+        self._video_preview_previous_button.grid(row=0, column=0, sticky="w")
+        ttk.Label(video_preview_navigation, textvariable=self._video_preview_page_var).grid(row=0, column=1)
+        self._video_preview_next_button = ttk.Button(
+            video_preview_navigation,
+            text="Nastepne",
+            command=lambda: self._change_video_preview_page(1),
+        )
+        self._video_preview_next_button.grid(row=0, column=2, sticky="e")
+
         self.dataset_format_label = ttk.Label(container, text="Format datasetu")
         self.dataset_format_combo = ttk.Combobox(
             container,
@@ -1722,14 +2138,140 @@ class CreateTaskDialog(BaseDialog):
 
         self.frame_stride_label = ttk.Label(container, text="Zapisz co N-tą klatkę")
         self.frame_stride_spinbox = ttk.Spinbox(container, from_=1, to=500, textvariable=self.frame_stride_var, width=10)
-        self.frame_stride_label.grid(row=9, column=0, sticky="w", pady=(12, 0))
-        self.frame_stride_spinbox.grid(row=9, column=1, sticky="w", pady=(12, 0))
+        self.frame_stride_label.grid(row=10, column=0, sticky="w", pady=(12, 0))
+        self.frame_stride_spinbox.grid(row=10, column=1, sticky="w", pady=(12, 0))
 
         actions = ttk.Frame(container)
-        actions.grid(row=10, column=0, columnspan=2, pady=(16, 0))
+        actions.grid(row=11, column=0, columnspan=2, pady=(16, 0))
         ttk.Button(actions, text="Anuluj", command=self._close).pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Utwórz task", command=self._save).pack(side="left")
 
+        self._update_source_mode()
+
+    def _on_video_preview_list_configure(self, _event: tk.Event) -> None:
+        if self._video_preview_canvas is None:
+            return
+        self._video_preview_canvas.configure(scrollregion=self._video_preview_canvas.bbox("all"))
+
+    def _on_video_preview_canvas_configure(self, event: tk.Event) -> None:
+        if self._video_preview_canvas is None or self._video_preview_window_id is None:
+            return
+        self._video_preview_canvas.itemconfigure(self._video_preview_window_id, width=event.width)
+
+    def _build_video_thumbnail(self, video_path: str, size: tuple[int, int] = (128, 72)):
+        if Image is None or ImageTk is None or ImageOps is None or cv2 is None:
+            return None
+
+        capture = cv2.VideoCapture(video_path)
+        try:
+            if not capture.isOpened():
+                return None
+            success, frame = capture.read()
+            if not success or frame is None:
+                return None
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            image = Image.fromarray(frame_rgb)
+            image = ImageOps.contain(image, size)
+            return ImageTk.PhotoImage(image)
+        except Exception:
+            return None
+        finally:
+            capture.release()
+
+    def _release_video_preview_photos(self) -> None:
+        for photo in self._video_preview_photos:
+            try:
+                self.tk.call("image", "delete", str(photo))
+            except tk.TclError:
+                pass
+        self._video_preview_photos = []
+
+    def _change_video_preview_page(self, page_change: int) -> None:
+        total_pages = max(1, (len(self.source_paths) + self.VIDEO_PREVIEWS_PER_PAGE - 1) // self.VIDEO_PREVIEWS_PER_PAGE)
+        self._video_preview_page = max(0, min(self._video_preview_page + page_change, total_pages - 1))
+        self._refresh_video_previews()
+
+    def _refresh_video_previews(self) -> None:
+        if self._video_preview_list_frame is None:
+            return
+
+        self._release_video_preview_photos()
+        for child in self._video_preview_list_frame.winfo_children():
+            child.destroy()
+
+        if not self.source_paths:
+            self._video_preview_page = 0
+            self._video_preview_page_var.set("Strona 0 z 0")
+            self._video_preview_previous_button.state(["disabled"])
+            self._video_preview_next_button.state(["disabled"])
+            ttk.Label(
+                self._video_preview_list_frame,
+                text="Brak wybranych plików wideo.",
+            ).grid(row=0, column=0, sticky="w")
+            return
+
+        total_pages = (len(self.source_paths) + self.VIDEO_PREVIEWS_PER_PAGE - 1) // self.VIDEO_PREVIEWS_PER_PAGE
+        self._video_preview_page = min(self._video_preview_page, total_pages - 1)
+        first_index = self._video_preview_page * self.VIDEO_PREVIEWS_PER_PAGE
+        video_paths = self.source_paths[first_index : first_index + self.VIDEO_PREVIEWS_PER_PAGE]
+        self._video_preview_page_var.set(f"Strona {self._video_preview_page + 1} z {total_pages}")
+        self._video_preview_previous_button.state(["!disabled"] if self._video_preview_page else ["disabled"])
+        self._video_preview_next_button.state(["!disabled"] if self._video_preview_page < total_pages - 1 else ["disabled"])
+
+        for index, video_path in enumerate(video_paths):
+            row = ttk.Frame(self._video_preview_list_frame, padding=(0, 0, 0, 8))
+            row.grid(row=index, column=0, sticky="ew")
+            row.columnconfigure(1, weight=1)
+
+            thumbnail = self._build_video_thumbnail(video_path)
+            thumb_holder = tk.Canvas(row, width=128, height=72, background="#0f172a", highlightthickness=0)
+            if thumbnail is not None:
+                thumb_holder.create_image(64, 36, image=thumbnail)
+                self._video_preview_photos.append(thumbnail)
+            else:
+                thumb_holder.create_text(64, 36, text="Brak\nminiatury", fill="#f8fafc", justify="center")
+            thumb_holder.grid(row=0, column=0, rowspan=2, sticky="w")
+
+            ttk.Label(row, text=Path(video_path).name, style="SubHeader.TLabel").grid(row=0, column=1, sticky="w", padx=(10, 0))
+            ttk.Label(row, text=video_path, foreground="#64748b", wraplength=420).grid(row=1, column=1, sticky="w", padx=(10, 0))
+            ttk.Button(row, text="Usun", width=8, command=lambda value=video_path: self._remove_video_source(value)).grid(
+                row=0,
+                column=2,
+                rowspan=2,
+                sticky="e",
+                padx=(10, 0),
+            )
+
+    def destroy(self) -> None:
+        self._release_video_preview_photos()
+        super().destroy()
+
+    def _remove_video_source(self, video_path: str) -> None:
+        if not self.source_paths:
+            return
+
+        try:
+            target_normalized = str(Path(video_path).resolve())
+        except Exception:
+            target_normalized = str(video_path).strip()
+
+        remaining_paths: list[str] = []
+        removed = False
+        for candidate in self.source_paths:
+            try:
+                normalized = str(Path(candidate).resolve())
+            except Exception:
+                normalized = str(candidate).strip()
+            if not removed and normalized == target_normalized:
+                removed = True
+                continue
+            remaining_paths.append(candidate)
+
+        if not removed:
+            return
+
+        self.source_paths = remaining_paths
+        self.source_path_var.set(self.source_paths[0] if self.source_paths else "")
         self._update_source_mode()
 
     def _browse_source(self) -> None:
@@ -1846,21 +2388,26 @@ class CreateTaskDialog(BaseDialog):
             self.images_button.configure(text="Wyczyść wybór", command=self._clear_selection)
             self.frame_stride_label.grid()
             self.frame_stride_spinbox.grid()
+            self.video_list_wrap.grid()
+            self._refresh_video_previews()
         elif folder_mode:
             self.source_button.configure(text="Dodaj folder")
             self.images_button.configure(text="Wyczyść wybór", command=self._clear_selection)
             self.frame_stride_label.grid_remove()
             self.frame_stride_spinbox.grid_remove()
+            self.video_list_wrap.grid_remove()
         elif dataset_mode:
             self.source_button.configure(text="Wybierz folder")
             self.images_button.configure(text="Wyczyść wybór", command=self._clear_selection)
             self.frame_stride_label.grid_remove()
             self.frame_stride_spinbox.grid_remove()
+            self.video_list_wrap.grid_remove()
         else:
             self.source_button.configure(text="Wybierz folder")
             self.images_button.configure(text="Dodaj zdjęcia", command=self._browse_images)
             self.frame_stride_label.grid_remove()
             self.frame_stride_spinbox.grid_remove()
+            self.video_list_wrap.grid_remove()
 
         if folder_mode:
             if self.source_paths:
