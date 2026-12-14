@@ -4,6 +4,22 @@ import sqlite3
 from pathlib import Path
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """Connection whose ``with`` block commits/rolls back and then closes it.
+
+    A plain ``sqlite3.Connection`` used as a context manager only ends the
+    transaction and stays open until garbage collection, which keeps file
+    handles around and makes "database is locked" errors more likely when
+    background workers write while the UI reads.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 class DatabaseManager:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
@@ -11,7 +27,7 @@ class DatabaseManager:
         self._initialize()
 
     def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database_path)
+        connection = sqlite3.connect(self.database_path, timeout=30, factory=_ClosingConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
@@ -80,10 +96,15 @@ class DatabaseManager:
                     last_page TEXT NOT NULL,
                     last_project_id INTEGER,
                     last_task_id INTEGER,
+                    last_image_id INTEGER,
                     window_width INTEGER NOT NULL,
                     window_height INTEGER NOT NULL,
                     last_model_config_json TEXT,
                     last_task_dialog_config_json TEXT,
+                    move_image_targets_json TEXT,
+                    language TEXT,
+                    show_model_result_dialog INTEGER,
+                    recent_model_configs_json TEXT,
                     updated_at TEXT NOT NULL
                 );
                 """
@@ -93,6 +114,11 @@ class DatabaseManager:
             self._ensure_column(connection, "annotations", "annotation_definition_json", "TEXT")
             self._ensure_column(connection, "app_sessions", "last_model_config_json", "TEXT")
             self._ensure_column(connection, "app_sessions", "last_task_dialog_config_json", "TEXT")
+            self._ensure_column(connection, "app_sessions", "last_image_id", "INTEGER")
+            self._ensure_column(connection, "app_sessions", "move_image_targets_json", "TEXT")
+            self._ensure_column(connection, "app_sessions", "language", "TEXT")
+            self._ensure_column(connection, "app_sessions", "show_model_result_dialog", "INTEGER")
+            self._ensure_column(connection, "app_sessions", "recent_model_configs_json", "TEXT")
 
     def _ensure_column(self, connection: sqlite3.Connection, table_name: str, column_name: str, definition: str) -> None:
         columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table_name})").fetchall()}

@@ -6,3 +6,10 @@ torchvision==0.24.0+cu128
 tensorflow-cpu>=2.16.0
 ultralytics>=8.2.0
 open-clip-torch>=2.24.0
+
+# Walidacja keypointów: zależności pakietu pose_data_validation (SKELETON-DATA-VALIDATION-TOOL).
+# Sam pakiet: pip install -e <ścieżka do repozytorium> --no-deps  (szczegóły w README.md)
+scikit-learn>=1.7
+faiss-cpu>=1.13
+PyYAML>=6.0
+tqdm>=4.67

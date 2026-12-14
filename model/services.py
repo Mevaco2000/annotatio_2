@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import importlib
 import json
+import math
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from database.repositories import AppRepository
+from model import progress
 from model.entities import LabelTemplate, SessionState
 from model.settings import AppSettings, build_settings_description
 
@@ -148,12 +150,24 @@ class AppService:
         self._last_dataset_import_report: dict[str, int] | None = None
         self._missing_dataset_image_keys: set[str] = set()
         self._dataset_image_name_index_cache: dict[str, dict[str, list[Path]]] = {}
+        self._model_cache: dict[tuple[str, str, str], tuple[tuple[int, int] | None, object]] = {}
+        self._last_export_report: dict[str, object] | None = None
 
     def get_default_projects_root(self) -> str:
         return str(self.projects_root)
 
     def get_start_description(self) -> str:
-        return "Jeszcze sie buduje tej"
+        return (
+            "Annotatio - narzędzie do annotacji i weryfikacji zbiorów danych wizji komputerowej.\n\n"
+            "Jak zacząć:\n"
+            "1. Projekty -> Nowy projekt: zdefiniuj etykiety (bbox, polygon, maska, skeleton, punkt, "
+            "polilinia, klasyfikacja).\n"
+            "2. W projekcie dodaj task: z folderu zdjęć, wybranych plików, klatek wideo albo importując dataset "
+            "(COCO, COCO Keypoints, Pascal VOC, ImageNet, YOLO Pose).\n"
+            "3. Annotuj ręcznie lub modelem (ONNX, PyTorch/Ultralytics, TensorFlow), a potem eksportuj dataset.\n"
+            "4. Weryfikacja annotacji: duplikaty (CLIP), nakładające się etykiety, Model in the loop oraz "
+            "walidacja keypointów (reguły strukturalne + ranking anomalii z pakietu pose_data_validation)."
+        )
 
     def get_settings_description(self) -> str:
         return build_settings_description(
@@ -162,8 +176,65 @@ class AppService:
             )
         )
 
+    def get_documentation_description(self) -> str:
+        return (
+            "Projekty i etykiety\n"
+            "Projekt ma typ (Klasyfikacja albo Wykrywanie) i listę etykiet. Dla etykiet geometrycznych można narysować "
+            "szablon na obrazie podglądowym - wtedy liczba punktów nowych annotacji jest sprawdzana (np. skeleton musi "
+            "mieć tyle keypointów co szablon).\n\n"
+            "Taski\n"
+            "Task to zestaw obrazów: z folderów, wybranych plików, klatek wideo (co N-ta klatka) albo z importu datasetu. "
+            "Taski można scalać (tylko w obrębie projektu), dzielić na równe części i przenosić między projektami. "
+            "Pojedyncze zdjęcie (razem z etykietami) przeniesiesz do taska w innym projekcie przyciskiem 'Przenieś do' "
+            "(lub klawiszem W) w widoku annotacji: przy pierwszym użyciu wybierasz projekt i task docelowy, potem zdjęcia trafiają tam "
+            "od razu, a cel zmienia przycisk z ołówkiem obok. "
+            "Usunięcie taska lub projektu nie kasuje klatek wideo ani podglądów, z których korzystają jeszcze inne taski.\n\n"
+            "Annotacja modelem\n"
+            "Autoadnotacja obsługuje modele ONNX, PyTorch/TorchScript/Ultralytics i TensorFlow (klasyfikacja, detekcja, pose, "
+            "segmentacja). Wczytany model jest buforowany, więc annotacja całego taska nie ładuje go dla każdego obrazu. "
+            "Poprzednie predykcje modelu na obrazie są zastępowane dopiero po udanej inferencji.\n"
+            "Model wybierasz w karcie 'Model autoadnotacji' w prawym panelu widoku annotacji: lista pamięta ostatnio "
+            "używane modele, 'Uruchom' (lub klawisz S) uruchamia wybrany model na bieżącym zdjęciu, a 'Wybierz…' "
+            "wskazuje nowy plik modelu i jego ustawienia.\n\n"
+            "Weryfikacja annotacji\n"
+            "- Grupy podobieństwa (CLIP): wyszukiwanie duplikatów i prawie identycznych obrazów.\n"
+            "  Grupy można filtrować po liczbie zdjęć i sortować, zdjęcia zaznaczać kliknięciem miniatury i usuwać razem, "
+            "a z otwartego zdjęcia przycisk 'Powrót do wyników' wraca do grup.\n"
+            "- Nakładające się etykiety: konflikty geometrii na jednym obrazie.\n"
+            "- Analiza położenia etykiet: etykiety poza obrazem, zdegenerowane i zdublowane oraz nietypowe położenie, "
+            "rozmiar i proporcje w obrębie klasy (odporny z-score: mediana i MAD), z mapą gęstości położeń każdej klasy; "
+            "kliknięcie punktu na mapie otwiera etykietę w edytorze.\n"
+            "- Model in the loop: dwuetapowy trening YOLO i ranking obrazów z największym błędem predykcji.\n"
+            "- Walidacja keypointów (etykiety Skeleton):\n"
+            "  1) reguły strukturalne - zła liczba keypointów, współrzędne poza obrazem lub NaN, wszystkie punkty ukryte, "
+            "nakładające się keypointy, zapadnięty szkielet, zdublowana adnotacja, nietypowa długość odcinka "
+            "(odporny z-score względem mediany całego taska);\n"
+            "  2) ranking anomalii z pakietu pose_data_validation (MergedRankingEvaluator): regresja odległości między "
+            "keypointami, tekstura LBP wokół keypointów w grupach podobnych obrazów (CLIP) i opcjonalnie maska "
+            "segmentacji. Oznaczane są błędy reguł, anomalie odległości, keypointy poza maską i top X% rankingu.\n"
+            "  Wyniki (CSV, summary.json, log) trafiają do verification_runs/keypoints_<task>_<data>. Z listy wyników "
+            "można przejść do edycji obrazu i wrócić do rankingu.\n\n"
+            "Pakiet pose_data_validation\n"
+            "Jeśli nie jest zainstalowany w środowisku aplikacji, jest szukany w ../Validation_skeleton_klaudiusz/Skrypty/github "
+            "oraz w folderze wskazanym zmienną środowiskową POSE_DATA_VALIDATION_PATH."
+        )
+
     def get_info_description(self) -> str:
-        return "Jeszcze sie buduje tej"
+        return (
+            "Skróty klawiszowe w widoku taska:\n"
+            "- A / D: poprzedni / następny obraz, Y / U: poprzedni / następny obraz bez etykiety\n"
+            "- Enter / N: dodaj lub zapisz etykietę, C: usuń etykiety z obrazu, V: kopiuj z poprzedniego obrazu\n"
+            "- H: ukryj/odkryj zaznaczony keypoint, Delete: usuń zaznaczoną etykietę\n"
+            "- Ctrl+C / Ctrl+V: kopiuj / wklej zaznaczoną etykietę\n"
+            "- W: przenieś zdjęcie do zapamiętanego taska, S: uruchom ostatni model na zdjęciu\n"
+            "- kółko myszy: zoom, środkowy / prawy przycisk lub strzałki: przesuwanie widoku\n"
+            "- edycja etykiety: rogi/punkty zmieniają kształt, środek przesuwa; Enter lub klik obok zapisuje\n\n"
+            "Dane aplikacji:\n"
+            f"- baza SQLite: database/annotatio.sqlite\n"
+            f"- domyślny folder projektów: {self.projects_root}\n"
+            "- wyniki weryfikacji i walidacji keypointów: verification_runs/\n"
+            "- treningi YOLO: model_trainings/"
+        )
 
     def get_available_export_formats(self, project_id: int) -> list[str]:
         project = self.get_project(project_id)
@@ -253,6 +324,12 @@ class AppService:
             raise ValueError("Nieznany typ projektu.")
         if not labels:
             raise ValueError("Projekt musi miec przynajmniej jedna etykiete.")
+        normalized_label_names = [label.name.strip().casefold() for label in labels]
+        if len(normalized_label_names) != len(set(normalized_label_names)):
+            # Imports and model class files resolve labels by name, so names must be unique.
+            raise ValueError("Nazwy etykiet w projekcie musza byc unikalne.")
+        if project_type == "Klasyfikacja" and any(label.label_type != "Klasyfikacja" for label in labels):
+            raise ValueError("Projekt typu Klasyfikacja może zawierać wyłącznie etykiety typu Klasyfikacja.")
 
         base_folder = self._resolve_projects_root(storage_folder)
         project_folder = self._build_project_storage_path(base_folder, clean_name)
@@ -304,6 +381,258 @@ class AppService:
             raise ValueError("Nie znaleziono projektu.")
         return project
 
+    def get_project_edit_data(self, project_id: int) -> tuple[object, list[LabelTemplate]]:
+        return self.get_project(project_id), self.repository.list_label_templates(project_id)
+
+    def get_project_edit_annotation_impact(
+        self,
+        project_id: int,
+        labels: list[LabelTemplate],
+    ) -> int:
+        existing_labels = {
+            int(label.id): label
+            for label in self.repository.list_label_templates(project_id)
+            if label.id is not None
+        }
+        submitted_ids = {int(label.id) for label in labels if label.id is not None}
+        affected_ids = [label_id for label_id in existing_labels if label_id not in submitted_ids]
+        affected_ids.extend(
+            label_id
+            for label_id, existing in existing_labels.items()
+            for submitted in labels
+            if submitted.id == label_id and submitted.label_type != existing.label_type
+        )
+        return self.repository.count_annotations_for_labels(sorted(set(affected_ids)))
+
+    def update_project(self, project_id: int, name: str, labels: list[LabelTemplate]) -> None:
+        project = self.get_project(project_id)
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Nazwa projektu nie moze byc pusta.")
+        if not labels:
+            raise ValueError("Projekt musi miec przynajmniej jedna etykiete.")
+        normalized_names = [label.name.strip().casefold() for label in labels]
+        if any(not name for name in normalized_names):
+            raise ValueError("Kazda etykieta musi miec nazwe.")
+        if len(normalized_names) != len(set(normalized_names)):
+            raise ValueError("Nazwy etykiet w projekcie musza byc unikalne.")
+        if project.project_type == "Klasyfikacja" and any(label.label_type != "Klasyfikacja" for label in labels):
+            raise ValueError("Projekt typu Klasyfikacja może zawierać wyłącznie etykiety typu Klasyfikacja.")
+        if any(label.label_type not in self.LABEL_TYPES for label in labels):
+            raise ValueError("Jedna z etykiet ma nieznany typ.")
+
+        existing_labels = {
+            int(label.id): label
+            for label in self.repository.list_label_templates(project_id)
+            if label.id is not None
+        }
+        submitted_existing_ids = {int(label.id) for label in labels if label.id is not None}
+        unknown_ids = submitted_existing_ids - set(existing_labels)
+        if unknown_ids:
+            raise ValueError("Jedna z edytowanych etykiet nie należy do tego projektu.")
+
+        project_folder = Path(project.storage_path) if project.storage_path else None
+        stored_labels: list[LabelTemplate] = []
+        for index, label in enumerate(labels, start=1):
+            # Steps: label previews (first third), database (second), project manifest (rest).
+            with progress.span(0.0, 0.33):
+                progress.report(index - 1, len(labels), details=label.name.strip())
+            preview_path = label.preview_image_path
+            if preview_path and project_folder is not None:
+                source_path = Path(preview_path)
+                try:
+                    source_path.resolve().relative_to(project_folder.resolve())
+                except ValueError:
+                    preview_path = self._store_label_preview(project_folder, preview_path, index, label.name.strip())
+            stored_labels.append(
+                LabelTemplate(
+                    id=label.id,
+                    name=label.name.strip(),
+                    label_type=label.label_type,
+                    preview_image_path=preview_path,
+                    preview_definition=label.preview_definition,
+                )
+            )
+
+        removed_ids = sorted(set(existing_labels) - submitted_existing_ids)
+        reset_annotation_ids = sorted(
+            label_id
+            for label_id, existing in existing_labels.items()
+            for submitted in stored_labels
+            if submitted.id == label_id and submitted.label_type != existing.label_type
+        )
+        try:
+            with progress.span(0.33, 0.9):
+                self.repository.update_project(
+                    project_id,
+                    clean_name,
+                    stored_labels,
+                    removed_ids,
+                    reset_annotation_ids,
+                )
+        except sqlite3.IntegrityError as error:
+            raise ValueError("Projekt o tej nazwie juz istnieje.") from error
+
+        progress.report(9, 10, details="Zapisywanie opisu projektu")
+        refreshed_labels = self.repository.list_label_templates(project_id)
+        if project_folder is not None:
+            self._write_project_manifest(
+                project_folder,
+                project_id,
+                clean_name,
+                project.project_type,
+                refreshed_labels,
+            )
+        progress.report(1, 1)
+
+    # ------------------------------------------------------------------ labels of a dataset (project or task)
+
+    def _require_project_task(self, project_id: int, task_id: int | None) -> None:
+        if task_id is None:
+            return
+        task = self.repository.get_task(task_id)
+        if task is None or task.project_id != project_id:
+            raise ValueError("Nie znaleziono taska w projekcie.")
+
+    def get_label_usage(self, project_id: int, task_id: int | None = None) -> list[dict[str, object]]:
+        """Labels of the project with their annotation and image counts in the whole project
+        (task_id None) or in one of its tasks."""
+        self.get_project(project_id)
+        self._require_project_task(project_id, task_id)
+        usage = self.repository.count_label_usage(project_id, task_id)
+        rows: list[dict[str, object]] = []
+        for label in self.repository.list_label_templates(project_id):
+            annotation_count, image_count = usage.get(int(label.id), (0, 0)) if label.id is not None else (0, 0)
+            rows.append(
+                {
+                    "id": label.id,
+                    "name": label.name,
+                    "label_type": label.label_type,
+                    "annotation_count": annotation_count,
+                    "image_count": image_count,
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _check_label_merge(source: LabelTemplate, target: LabelTemplate) -> None:
+        if source.label_type != target.label_type:
+            raise ValueError(
+                f"Etykieta '{target.name}' ma typ {target.label_type}, a '{source.name}' typ {source.label_type}. "
+                "Połączyć można tylko etykiety tego samego typu."
+            )
+        if source.label_type == "Skeleton":
+            source_points = (source.preview_definition or {}).get("point_count")
+            target_points = (target.preview_definition or {}).get("point_count")
+            if isinstance(source_points, int) and isinstance(target_points, int) and source_points != target_points:
+                raise ValueError(
+                    f"Etykiety '{source.name}' i '{target.name}' mają różną liczbę keypointów ({source_points} i {target_points})."
+                )
+
+    def rename_label(
+        self,
+        project_id: int,
+        label_id: int,
+        new_name: str,
+        task_id: int | None = None,
+    ) -> dict[str, object]:
+        """Give a label a new name in the whole project or in one task.
+
+        - The name of another label of the project: the annotations are moved to that label
+          (same type required); in the project scope the renamed label is removed (merge).
+        - A new name, project scope: the label and all its annotations are renamed.
+        - A new name, task scope: a label with that name (same type and sketch) is added to the
+          project and the task's annotations are moved to it; the old label stays in the project.
+
+        Returns {"action": "renamed" | "merged" | "created", "target_name", "annotation_count"}.
+        """
+        project = self.get_project(project_id)
+        self._require_project_task(project_id, task_id)
+        labels = self.repository.list_label_templates(project_id)
+        source = next((label for label in labels if label.id == label_id), None)
+        if source is None:
+            raise ValueError("Nie znaleziono etykiety w projekcie.")
+        clean_name = new_name.strip()
+        if not clean_name:
+            raise ValueError("Nazwa etykiety nie może być pusta.")
+        if clean_name == source.name:
+            raise ValueError("Nowa nazwa jest taka sama jak obecna.")
+        if task_id is not None and not self.repository.count_label_usage(project_id, task_id).get(int(label_id)):
+            raise ValueError(f"Etykieta '{source.name}' nie ma adnotacji w wybranym tasku.")
+
+        target = next(
+            (
+                label
+                for label in labels
+                if label.id != label_id and label.name.strip().casefold() == clean_name.casefold()
+            ),
+            None,
+        )
+        if target is not None:
+            self._check_label_merge(source, target)
+            annotation_count = self.repository.reassign_label_annotations(
+                project_id,
+                int(label_id),
+                target_label_id=int(target.id),
+                task_id=task_id,
+                delete_source=task_id is None,
+            )
+            result = {"action": "merged", "target_name": target.name, "annotation_count": annotation_count}
+        elif task_id is None:
+            annotation_count = self.repository.rename_label_template(project_id, int(label_id), clean_name)
+            result = {"action": "renamed", "target_name": clean_name, "annotation_count": annotation_count}
+        else:
+            annotation_count = self.repository.reassign_label_annotations(
+                project_id,
+                int(label_id),
+                task_id=task_id,
+                new_target=LabelTemplate(
+                    id=None,
+                    name=clean_name,
+                    label_type=source.label_type,
+                    preview_image_path=source.preview_image_path,
+                    preview_definition=source.preview_definition,
+                ),
+            )
+            result = {"action": "created", "target_name": clean_name, "annotation_count": annotation_count}
+        self._refresh_project_manifest(project)
+        return result
+
+    def delete_label(self, project_id: int, label_id: int, task_id: int | None = None) -> int:
+        """Delete a label with all its annotations (task_id None), or only its annotations in one
+        task (the label stays in the project). Returns the number of deleted annotations."""
+        project = self.get_project(project_id)
+        self._require_project_task(project_id, task_id)
+        labels = self.repository.list_label_templates(project_id)
+        if not any(label.id == label_id for label in labels):
+            raise ValueError("Nie znaleziono etykiety w projekcie.")
+        if task_id is None and len(labels) <= 1:
+            raise ValueError("Projekt musi miec przynajmniej jedna etykiete.")
+        deleted = self.repository.delete_label_annotations(
+            project_id,
+            int(label_id),
+            task_id=task_id,
+            delete_template=task_id is None,
+        )
+        if task_id is None:
+            self._refresh_project_manifest(project)
+        return deleted
+
+    def _refresh_project_manifest(self, project) -> None:
+        """Rewrite project.json after the labels changed (a missing project folder is skipped)."""
+        if not project.storage_path:
+            return
+        project_folder = Path(project.storage_path)
+        if not project_folder.is_dir():
+            return
+        self._write_project_manifest(
+            project_folder,
+            project.id,
+            project.name,
+            project.project_type,
+            self.repository.list_label_templates(project.id),
+        )
+
     def list_tasks(self, project_id: int):
         return self.repository.list_tasks(project_id)
 
@@ -332,10 +661,13 @@ class AppService:
         clean_folder_paths = self._normalize_path_list(dataset_folders)
         clean_video_paths = self._normalize_path_list(video_paths)
         if import_mode == "images" and image_paths:
-            resolved_image_paths = self._validate_explicit_image_paths(image_paths)
+            # Steps: checking the files (first half), adding them to the task (second half).
+            with progress.span(0.0, 0.5):
+                resolved_image_paths = self._validate_explicit_image_paths(image_paths)
             common_path = Path(os.path.commonpath(resolved_image_paths))
             dataset_path = common_path if common_path.is_dir() else common_path.parent
-            return self.repository.create_task(project_id, clean_name, str(dataset_path), resolved_image_paths)
+            with progress.span(0.5, 1.0):
+                return self.repository.create_task(project_id, clean_name, str(dataset_path), resolved_image_paths)
 
         if import_mode == "video":
             if clean_video_path and not clean_video_paths:
@@ -407,24 +739,31 @@ class AppService:
 
             combined_image_paths: list[str] = []
             seen_paths: set[str] = set()
-            for folder_path in clean_folder_paths:
+            # Steps: scanning the folders (first half), adding the images to the task (second half).
+            for folder_index, folder_path in enumerate(clean_folder_paths):
                 folder = Path(folder_path)
                 if not folder.exists() or not folder.is_dir():
                     raise ValueError(f"Wskazany folder z datasetem nie istnieje: {folder_path}")
-                for image_path in self._collect_image_paths_from_folder(folder):
-                    resolved_key = str(Path(image_path).resolve())
-                    if resolved_key in seen_paths:
-                        continue
-                    seen_paths.add(resolved_key)
-                    combined_image_paths.append(image_path)
+                with progress.span(0.0, 0.5), progress.stage(folder_index, len(clean_folder_paths)):
+                    progress.report(0, 1, details=f"Wyszukiwanie obrazów: {folder.name}")
+                    folder_image_paths = self._collect_image_paths_from_folder(folder)
+                    with progress.span(0.5, 1.0):
+                        for path_index, image_path in enumerate(folder_image_paths, start=1):
+                            progress.report(path_index, len(folder_image_paths))
+                            resolved_key = str(Path(image_path).resolve())
+                            if resolved_key in seen_paths:
+                                continue
+                            seen_paths.add(resolved_key)
+                            combined_image_paths.append(image_path)
             if not combined_image_paths:
                 raise ValueError("W wybranych folderach nie ma obslugiwanych obrazow.")
-            return self.repository.create_task(
-                project_id,
-                clean_name,
-                " | ".join(clean_folder_paths),
-                combined_image_paths,
-            )
+            with progress.span(0.5, 1.0):
+                return self.repository.create_task(
+                    project_id,
+                    clean_name,
+                    " | ".join(clean_folder_paths),
+                    combined_image_paths,
+                )
 
         raise ValueError("Wybierz folder datasetu, zdjęcia albo plik wideo do importu.")
 
@@ -775,6 +1114,7 @@ class AppService:
 
         allowed_types_set = {value for value in (allowed_label_types or []) if value in self.LABEL_TYPES}
         allowed_label_names: set[str] | None = None
+        # Steps: reading the dataset's annotation files (first 40% of the bar), adding images and labels.
         if allowed_types_set:
             inferred_labels = self._infer_project_labels_from_dataset(
                 dataset_root,
@@ -787,12 +1127,14 @@ class AppService:
 
         self._missing_dataset_image_keys = set()
         labels = self.repository.list_label_templates(project_id)
-        imported_items = self._load_dataset_import_items(
-            dataset_root,
-            dataset_format,
-            labels,
-            allowed_label_names=allowed_label_names,
-        )
+        progress.report(0, 1, status="Wczytywanie adnotacji datasetu")
+        with progress.span(0.0, 0.4):
+            imported_items = self._load_dataset_import_items(
+                dataset_root,
+                dataset_format,
+                labels,
+                allowed_label_names=allowed_label_names,
+            )
         skipped_missing_images = len(self._missing_dataset_image_keys)
         if not imported_items:
             if skipped_missing_images > 0:
@@ -821,37 +1163,54 @@ class AppService:
         if progress_callback is not None:
             progress_callback(0, total_images_to_import, "Przygotowanie importu", 0)
 
-        task_id = self.repository.create_task(
-            project_id,
-            task_name,
-            str(dataset_root),
-            [item["image_path"] for item in normalized_items],
-        )
+        with progress.span(0.4, 0.5):
+            task_id = self.repository.create_task(
+                project_id,
+                task_name,
+                str(dataset_root),
+                [item["image_path"] for item in normalized_items],
+            )
         try:
             images = self.repository.list_images(task_id)
             image_id_by_path = {str(Path(image.file_path).resolve()): image.id for image in images}
+            labels_by_id = {int(label.id): label for label in labels if label.id is not None}
+            pending_rows: list[dict[str, object]] = []
             imported_annotations = 0
             completed_images = 0
+            progress_every = max(1, total_images_to_import // 200)
             for item in normalized_items:
-                image_path = str(Path(item["image_path"]).resolve())
-                image_id = image_id_by_path.get(str(Path(item["image_path"]).resolve()))
-                if image_id is None:
-                    completed_images += 1
+                image_path = item["image_path"]
+                image_id = image_id_by_path.get(image_path)
+                if image_id is not None:
+                    for annotation in item["annotations"]:
+                        label_id = int(annotation["label_template_id"])
+                        label = labels_by_id.get(label_id) or self._find_label_template(label_id)
+                        labels_by_id[label_id] = label
+                        annotation_definition = annotation.get("annotation_definition")
+                        self._validate_annotation_definition(label, annotation_definition)
+                        pending_rows.append(
+                            {
+                                "image_id": image_id,
+                                "label_template_id": label_id,
+                                "label_name": label.name,
+                                "label_type": label.label_type,
+                                "annotation_definition": annotation_definition,
+                                "source": "import",
+                                "note": str(annotation.get("note", "")),
+                            }
+                        )
+                        imported_annotations += 1
+                    # Write in chunks: one transaction per chunk instead of one connection per annotation.
+                    if len(pending_rows) >= 2000:
+                        self.repository.add_annotations_bulk(pending_rows)
+                        pending_rows = []
+                completed_images += 1
+                if completed_images % progress_every == 0 or completed_images == total_images_to_import:
+                    with progress.span(0.5, 1.0):
+                        progress.report(completed_images, total_images_to_import)
                     if progress_callback is not None:
                         progress_callback(completed_images, total_images_to_import, Path(image_path).name, imported_annotations)
-                    continue
-                for annotation in item["annotations"]:
-                    self._store_annotation(
-                        image_id=image_id,
-                        label_template_id=int(annotation["label_template_id"]),
-                        note=str(annotation.get("note", "")),
-                        annotation_definition=annotation.get("annotation_definition"),
-                        source="import",
-                    )
-                    imported_annotations += 1
-                completed_images += 1
-                if progress_callback is not None:
-                    progress_callback(completed_images, total_images_to_import, Path(image_path).name, imported_annotations)
+            self.repository.add_annotations_bulk(pending_rows)
             self._last_dataset_import_report = {
                 "skipped_missing_images": skipped_missing_images,
             }
@@ -869,7 +1228,8 @@ class AppService:
 
     def _validate_explicit_image_paths(self, image_paths: list[str]) -> list[str]:
         resolved_paths: list[str] = []
-        for raw_path in image_paths:
+        for path_index, raw_path in enumerate(image_paths, start=1):
+            progress.report(path_index, len(image_paths))
             path = Path(raw_path)
             if not path.exists() or not path.is_file():
                 raise ValueError(f"Nie znaleziono wybranego pliku: {raw_path}")
@@ -977,15 +1337,8 @@ class AppService:
         return saved_paths
 
     def get_task_workspace(self, task_id: int) -> dict:
-        task = None
-        for project in self.list_projects():
-            tasks = self.repository.list_tasks(project.id)
-            task = next((item for item in tasks if item.id == task_id), None)
-            if task:
-                project_details = self.get_project(project.id)
-                break
-        else:
-            raise ValueError("Nie znaleziono taska.")
+        task = self._find_task(task_id)
+        project_details = self.get_project(task.project_id)
 
         labels = self.repository.list_label_templates(task.project_id)
         images = self.repository.list_images(task_id)
@@ -1051,35 +1404,384 @@ class AppService:
     def delete_image(self, image_id: int) -> None:
         self.repository.delete_image(image_id)
 
+    def delete_images(self, image_ids: list[int]) -> None:
+        self.repository.delete_images(image_ids)
+
     def delete_project(self, project_id: int) -> None:
         project = self.get_project(project_id)
+        # Steps: database (first tenth), checking which files are still used, deleting the files (rest).
+        progress.report(0, 10, details="Usuwanie projektu z bazy danych")
         self.repository.delete_project(project_id)
 
         if project.storage_path:
             project_folder = Path(project.storage_path)
             if project_folder.exists() and project_folder.is_dir():
-                shutil.rmtree(project_folder, ignore_errors=True)
+                progress.report(1, 10, details="Sprawdzanie plików używanych przez inne projekty")
+                # Tasks merged into other projects keep pointing at this project's
+                # extracted video frames and label previews; keep those files.
+                still_referenced = self.repository.find_referenced_paths_under(
+                    project_folder,
+                    exclude_project_id=project_id,
+                )
+                with progress.span(0.2, 1.0):
+                    self._remove_tree_preserving(project_folder, still_referenced)
+        progress.report(10, 10)
 
     def delete_task(self, task_id: int) -> None:
         task = self._find_task(task_id)
         project = self.get_project(task.project_id)
         managed_import_roots: set[Path] = set()
 
+        # Steps: finding the task's own files (first tenth), database, deleting the files (rest).
         if project.storage_path:
             imports_root = Path(project.storage_path) / "task_imports"
             if imports_root.exists():
-                for image in self.repository.list_images(task_id):
-                    image_path = Path(image.file_path)
-                    try:
-                        image_path.relative_to(imports_root)
-                    except ValueError:
-                        continue
-                    managed_import_roots.add(image_path.parent)
+                images = self.repository.list_images(task_id)
+                with progress.span(0.0, 0.1):
+                    for image_index, image in enumerate(images, start=1):
+                        progress.report(image_index, len(images))
+                        image_path = Path(image.file_path)
+                        try:
+                            image_path.relative_to(imports_root)
+                        except ValueError:
+                            continue
+                        managed_import_roots.add(image_path.parent)
 
+        progress.report(1, 10, details="Usuwanie taska z bazy danych")
         self.repository.delete_task(task_id)
 
-        for managed_root in sorted(managed_import_roots, key=lambda path: len(path.parts), reverse=True):
-            shutil.rmtree(managed_root, ignore_errors=True)
+        ordered_roots = sorted(managed_import_roots, key=lambda path: len(path.parts), reverse=True)
+        for root_index, managed_root in enumerate(ordered_roots):
+            # Merge/split copy image rows, not files: another task may still use these frames.
+            still_referenced = self.repository.find_referenced_paths_under(managed_root)
+            with progress.span(0.2, 1.0), progress.stage(root_index, len(ordered_roots)):
+                self._remove_tree_preserving(managed_root, still_referenced)
+        progress.report(10, 10)
+
+    @classmethod
+    def _remove_tree_preserving(cls, root: Path, keep_paths: list[str]) -> None:
+        """Delete ``root`` recursively, except files listed in ``keep_paths`` (and their folders).
+
+        Files are deleted one by one (instead of ``shutil.rmtree``) so the loading screen can
+        show how far the deletion is; files that cannot be deleted are skipped, as before.
+        """
+        if not keep_paths:
+            cls._delete_tree_with_progress(root, lambda _path: False, delete_root=True)
+            return
+        keep_keys = {os.path.normcase(os.path.normpath(str(path))) for path in keep_paths}
+        keep_dirs: set[str] = set()
+        for key in keep_keys:
+            parent = os.path.dirname(key)
+            while parent and parent not in keep_dirs:
+                keep_dirs.add(parent)
+                next_parent = os.path.dirname(parent)
+                if next_parent == parent:
+                    break
+                parent = next_parent
+
+        def is_needed(path: Path) -> bool:
+            key = os.path.normcase(os.path.normpath(str(path)))
+            return key in keep_keys or key in keep_dirs
+
+        cls._delete_tree_with_progress(root, is_needed, delete_root=False)
+
+    @staticmethod
+    def _delete_tree_with_progress(root: Path, is_needed, delete_root: bool) -> None:
+        """Delete everything under ``root`` that ``is_needed`` does not keep, reporting each file.
+
+        A needed folder stays and only its content is checked; a folder that is not needed is
+        deleted with everything in it. Symlinks are removed, never followed. Errors are skipped.
+        """
+        files: list[Path] = []
+        folders: list[Path] = []
+
+        def collect(folder: Path) -> None:
+            try:
+                children = list(folder.iterdir())
+            except OSError:
+                return
+            for child in children:
+                needed = is_needed(child)
+                if child.is_dir() and not child.is_symlink():
+                    collect(child)
+                    if not needed:
+                        # Appended after its content: folders are removed bottom-up.
+                        folders.append(child)
+                elif not needed:
+                    files.append(child)
+
+        progress.report(0, 1, details="Wyszukiwanie plików do usunięcia")
+        collect(root)
+        if delete_root:
+            folders.append(root)
+        total = len(files) + len(folders)
+        for index, path in enumerate(files, start=1):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            progress.report(index, total, details="Usuwanie plików")
+        for index, folder in enumerate(folders, start=len(files) + 1):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+            progress.report(index, total)
+
+    def move_task(self, task_id: int, target_project_id: int) -> None:
+        task = self._find_task(task_id)
+        source_project = self.get_project(task.project_id)
+        target_project = self.get_project(target_project_id)
+        if source_project.id == target_project.id:
+            raise ValueError("Task znajduje się już w wybranym projekcie.")
+        if source_project.project_type != target_project.project_type:
+            raise ValueError("Task można przenieść tylko do projektu tego samego typu.")
+
+        annotations_by_image = self.repository.list_annotations_for_task(task_id)
+        label_id_mapping = self._map_annotation_labels_to_project(
+            source_project,
+            target_project,
+            [annotation for annotations in annotations_by_image.values() for annotation in annotations],
+            "Task zawiera niespójne dane etykiet i nie może zostać bezpiecznie przeniesiony.",
+        )
+        copied_roots: list[Path] = []
+        source_roots_to_targets: dict[Path, Path] = {}
+        image_path_mapping: dict[int, str] = {}
+        try:
+            if source_project.storage_path and target_project.storage_path:
+                source_imports_root = (Path(source_project.storage_path) / "task_imports").resolve()
+                target_imports_root = Path(target_project.storage_path) / "task_imports"
+                managed_images: list[tuple[int, Path, Path]] = []
+                for image in self.repository.list_images(task_id):
+                    image_path = Path(image.file_path).resolve()
+                    try:
+                        relative_path = image_path.relative_to(source_imports_root)
+                    except ValueError:
+                        continue
+                    managed_images.append((image.id, image_path, source_imports_root / relative_path.parts[0]))
+                source_managed_roots = list(dict.fromkeys(root for _image_id, _path, root in managed_images))
+                # Steps: copying the task's own files (most of the bar), database, removing the originals.
+                for root_index, source_managed_root in enumerate(source_managed_roots):
+                    target_imports_root.mkdir(parents=True, exist_ok=True)
+                    target_managed_root = self._unique_path(target_imports_root / source_managed_root.name)
+                    # Registered before copying, so a copy that fails halfway is cleaned up too.
+                    copied_roots.append(target_managed_root)
+                    with progress.span(0.0, 0.75), progress.stage(root_index, len(source_managed_roots)):
+                        self._copy_tree_with_progress(source_managed_root, target_managed_root)
+                    source_roots_to_targets[source_managed_root] = target_managed_root
+                for image_id, image_path, source_managed_root in managed_images:
+                    target_managed_root = source_roots_to_targets[source_managed_root]
+                    image_path_mapping[image_id] = str(target_managed_root / image_path.relative_to(source_managed_root))
+
+            moved_dataset_path = task.dataset_path
+            if moved_dataset_path:
+                dataset_path = Path(moved_dataset_path).resolve()
+                for source_root, target_root in source_roots_to_targets.items():
+                    try:
+                        moved_dataset_path = str(target_root / dataset_path.relative_to(source_root))
+                        break
+                    except ValueError:
+                        continue
+            progress.report(3, 4, details="Zapisywanie zmian w bazie danych")
+            with progress.span(0.75, 0.85):
+                self.repository.move_task(
+                    task_id,
+                    target_project.id,
+                    label_id_mapping,
+                    image_path_mapping,
+                    moved_dataset_path,
+                )
+        except Exception:
+            for copied_root in copied_roots:
+                shutil.rmtree(copied_root, ignore_errors=True)
+            raise
+
+        source_roots = list(source_roots_to_targets)
+        for root_index, source_root in enumerate(source_roots):
+            if not self.repository.is_image_path_root_used_by_other_task(task_id, source_root):
+                with progress.span(0.85, 1.0), progress.stage(root_index, len(source_roots)):
+                    self._delete_tree_with_progress(source_root, lambda _path: False, delete_root=True)
+        progress.report(1, 1)
+
+    @staticmethod
+    def _copy_tree_with_progress(source: Path, target: Path) -> None:
+        """``shutil.copytree`` that reports every copied file."""
+        progress.report(0, 1, details="Wyszukiwanie plików do skopiowania")
+        total = sum(len(file_names) for _folder, _subfolders, file_names in os.walk(source))
+        copied = 0
+
+        def copy_file(source_file, target_file):
+            nonlocal copied
+            result = shutil.copy2(source_file, target_file)
+            copied += 1
+            progress.report(copied, total, details="Kopiowanie plików taska")
+            return result
+
+        shutil.copytree(source, target, copy_function=copy_file)
+
+    def _map_annotation_labels_to_project(
+        self,
+        source_project,
+        target_project,
+        annotations: list,
+        inconsistent_labels_error: str,
+    ) -> dict[int, int]:
+        """Map label ids used by ``annotations`` onto ``target_project`` labels (matched by name).
+
+        Labels missing in the target project are created there.
+        """
+        used_source_label_ids = {
+            int(annotation.label_template_id)
+            for annotation in annotations
+            if annotation.label_template_id is not None
+        }
+        project_source_labels = {
+            int(label.id): label
+            for label in self.repository.list_label_templates(source_project.id)
+            if label.id is not None and int(label.id) in used_source_label_ids
+        }
+        source_labels = dict(project_source_labels)
+        for annotation in annotations:
+            if annotation.label_template_id is None:
+                continue
+            source_label_id = int(annotation.label_template_id)
+            existing = source_labels.get(source_label_id)
+            if existing is not None:
+                if existing.name != annotation.label_name or existing.label_type != annotation.label_type:
+                    raise ValueError(inconsistent_labels_error)
+                continue
+            source_labels[source_label_id] = LabelTemplate(
+                id=source_label_id,
+                name=annotation.label_name,
+                label_type=annotation.label_type,
+            )
+
+        target_labels = self.repository.list_label_templates(target_project.id)
+        target_by_name = {label.name.strip().casefold(): label for label in target_labels}
+        missing_labels: list[LabelTemplate] = []
+        for source_label in source_labels.values():
+            matching_target = target_by_name.get(source_label.name.strip().casefold())
+            if matching_target is not None and matching_target.label_type != source_label.label_type:
+                raise ValueError(
+                    f"Projekt docelowy ma etykietę '{source_label.name}' innego typu: {matching_target.label_type}."
+                )
+            if matching_target is None:
+                missing_labels.append(
+                    LabelTemplate(
+                        id=None,
+                        name=source_label.name,
+                        label_type=source_label.label_type,
+                        preview_image_path=source_label.preview_image_path,
+                        preview_definition=source_label.preview_definition,
+                    )
+                )
+        if missing_labels:
+            if target_project.storage_path:
+                Path(target_project.storage_path).mkdir(parents=True, exist_ok=True)
+            self.update_project(target_project.id, target_project.name, [*target_labels, *missing_labels])
+            target_labels = self.repository.list_label_templates(target_project.id)
+            target_by_name = {label.name.strip().casefold(): label for label in target_labels}
+
+        return {
+            source_label_id: int(target_by_name[source_label.name.strip().casefold()].id)
+            for source_label_id, source_label in source_labels.items()
+        }
+
+    def list_move_image_targets(self, source_project_id: int) -> list[tuple[object, list]]:
+        """Projects (same type, other than the source) with their tasks, for moving single images."""
+        source_project = self.get_project(source_project_id)
+        return [
+            (project, self.repository.list_tasks(project.id))
+            for project in self.repository.list_projects()
+            if project.id != source_project.id and project.project_type == source_project.project_type
+        ]
+
+    def create_empty_task(self, project_id: int, task_name: str) -> int:
+        clean_name = task_name.strip()
+        if not clean_name:
+            raise ValueError("Podaj nazwę taska.")
+        self.get_project(project_id)
+        return self.repository.create_task(project_id, clean_name, "", [])
+
+    def move_image(self, image_id: int, target_task_id: int) -> str:
+        """Move one image with its annotations to a task of another project.
+
+        Files stored in the source project's managed ``task_imports`` folder are copied
+        into the target project's storage, and removed from the source when no other
+        image uses them. Files from external dataset folders keep their path.
+        Returns the image's final file path.
+        """
+        image = self.repository.get_image(image_id)
+        if image is None or image.is_deleted:
+            raise ValueError("Nie znaleziono zdjęcia do przeniesienia.")
+        source_task = self._find_task(image.task_id)
+        target_task = self._find_task(target_task_id)
+        source_project = self.get_project(source_task.project_id)
+        target_project = self.get_project(target_task.project_id)
+        if source_task.id == target_task.id:
+            raise ValueError("Zdjęcie znajduje się już w wybranym tasku.")
+        if source_project.project_type != target_project.project_type:
+            raise ValueError("Zdjęcie można przenieść tylko do projektu tego samego typu.")
+
+        label_id_mapping = self._map_annotation_labels_to_project(
+            source_project,
+            target_project,
+            self.repository.list_annotations(image_id),
+            "Zdjęcie ma niespójne dane etykiet i nie może zostać bezpiecznie przeniesione.",
+        )
+
+        source_file = Path(image.file_path)
+        new_file_path: str | None = None
+        managed_source_file: Path | None = None
+        if source_project.storage_path and target_project.storage_path and source_file.exists():
+            source_imports_root = (Path(source_project.storage_path) / "task_imports").resolve()
+            try:
+                source_file.resolve().relative_to(source_imports_root)
+                managed_source_file = source_file
+            except ValueError:
+                managed_source_file = None
+            if managed_source_file is not None:
+                target_folder = Path(target_project.storage_path) / "task_imports" / "moved_images"
+                target_folder.mkdir(parents=True, exist_ok=True)
+                target_file = self._unique_file_path(target_folder / source_file.name)
+                shutil.copy2(source_file, target_file)
+                new_file_path = str(target_file)
+
+        try:
+            self.repository.move_image(image_id, target_task.id, label_id_mapping, new_file_path)
+        except Exception:
+            if new_file_path is not None:
+                try:
+                    Path(new_file_path).unlink()
+                except OSError:
+                    pass
+            raise
+
+        # Merge/split copy image rows, not files: keep the source file while another task uses it.
+        if managed_source_file is not None and not self.repository.find_referenced_paths_under(managed_source_file):
+            try:
+                managed_source_file.unlink()
+            except OSError:
+                pass
+        return new_file_path or image.file_path
+
+    @staticmethod
+    def _unique_file_path(path: Path) -> Path:
+        candidate = path
+        suffix = 2
+        while candidate.exists():
+            candidate = path.with_name(f"{path.stem}_{suffix}{path.suffix}")
+            suffix += 1
+        return candidate
+
+    @staticmethod
+    def _unique_path(path: Path) -> Path:
+        candidate = path
+        suffix = 2
+        while candidate.exists():
+            candidate = path.with_name(f"{path.name}_{suffix}")
+            suffix += 1
+        return candidate
 
     def auto_label_image(
         self,
@@ -1155,9 +1857,7 @@ class AppService:
         if project_type == "Wykrywanie" and label_types <= {"Bounding box"} and labels:
             options.append(("detection", self.MODEL_INFERENCE_OPTIONS["detection"]))
         if project_type == "Wykrywanie" and label_types <= {"Skeleton", "Point"} and labels:
-            pose_keypoint_count = self._get_supported_pose_keypoint_count(labels)
-            if pose_keypoint_count is not None:
-                options.append(("pose", self.MODEL_INFERENCE_OPTIONS["pose"]))
+            options.append(("pose", self.MODEL_INFERENCE_OPTIONS["pose"]))
         if project_type == "Wykrywanie" and label_types <= {"Polygon", "Segmentacja (maska)"} and labels:
             options.append(("segmentation", self.MODEL_INFERENCE_OPTIONS["segmentation"]))
         return options
@@ -1211,10 +1911,11 @@ class AppService:
         if image is None:
             raise ValueError("Nie udalo sie wczytac aktualnego obrazu do inferencji modelu.")
 
-        self._clear_model_annotations(image_id)
+        # Previous model annotations are cleared only after the new inference succeeded,
+        # so a failing model does not wipe the earlier predictions of this image.
         if inference_mode == "classification":
             if model_runtime == "onnx":
-                net = cv2.dnn.readNetFromONNX(str(model_file))
+                net = self._load_onnx_net(str(model_file))
                 predicted_label = self._predict_classification_label(
                     net=net,
                     image=image,
@@ -1247,6 +1948,7 @@ class AppService:
                     input_width=input_width,
                     input_height=input_height,
                 )
+            self._clear_model_annotations(image_id)
             self.repository.add_annotation(
                 image_id=image_id,
                 label_template_id=predicted_label.id or 0,
@@ -1259,7 +1961,7 @@ class AppService:
             return 1
 
         if model_runtime == "onnx":
-            net = cv2.dnn.readNetFromONNX(str(model_file))
+            net = self._load_onnx_net(str(model_file))
             if inference_mode == "detection":
                 predictions = self._predict_yolo_detection_annotations(
                     net=net,
@@ -1373,6 +2075,7 @@ class AppService:
                 )
             else:
                 raise ValueError("Wybrany tryb inferencji modelu nie jest obslugiwany.")
+        self._clear_model_annotations(image_id)
         if not predictions:
             return 0
 
@@ -1566,11 +2269,7 @@ class AppService:
         input_width: int,
         input_height: int,
     ) -> list[tuple[LabelTemplate, dict[str, object], float]]:
-        pose_keypoint_count = self._get_supported_pose_keypoint_count(labels)
-        if pose_keypoint_count is None:
-            raise ValueError(
-                "YOLO Pose wymaga etykiet typu Skeleton albo Point z taka sama liczba keypointow w calym projekcie."
-            )
+        configured_pose_keypoint_count = self._get_supported_pose_keypoint_count(labels)
 
         blob = cv2.dnn.blobFromImage(image, scalefactor=1.0 / 255.0, size=(input_width, input_height), swapRB=True, crop=False)
         net.setInput(blob)
@@ -1582,6 +2281,16 @@ class AppService:
             raise ValueError("Model YOLO Pose zwrocil nieobslugiwany format wynikow.")
 
         expected_class_count = len(class_names) if class_names is not None else len(labels)
+        pose_keypoint_count = configured_pose_keypoint_count
+        if pose_keypoint_count is None:
+            inferred_keypoint_count = self._infer_pose_keypoint_count_from_prediction_shape(predictions, expected_class_count)
+            if inferred_keypoint_count is None:
+                raise ValueError(
+                    "Nie udalo sie ustalic liczby keypointow z wyjscia modelu YOLO Pose. "
+                    "Sprawdz czy model zwraca bbox, klasy i keypointy w formacie Ultralytics."
+                )
+            pose_keypoint_count = inferred_keypoint_count
+
         keypoint_value_count = pose_keypoint_count * 3
         minimum_columns = 4 + expected_class_count + keypoint_value_count
         if predictions.shape[1] < minimum_columns and predictions.shape[0] >= minimum_columns:
@@ -1641,8 +2350,8 @@ class AppService:
                 visibility_score = float(keypoint_values[offset + 2])
                 is_visible = visibility_score >= confidence_threshold if 0.0 <= visibility_score <= 1.0 else visibility_score > 0.0
                 point_payload: dict[str, object] = {
-                    "x": round(min(1.0, max(0.0, keypoint_x / max(image_width, 1))), 6) if is_visible else 0.0,
-                    "y": round(min(1.0, max(0.0, keypoint_y / max(image_height, 1))), 6) if is_visible else 0.0,
+                    "x": round(min(1.0, max(0.0, keypoint_x / max(image_width, 1))), 6),
+                    "y": round(min(1.0, max(0.0, keypoint_y / max(image_height, 1))), 6),
                 }
                 if not is_visible:
                     point_payload["visibility"] = 0
@@ -1678,6 +2387,26 @@ class AppService:
             index = int(raw_index[0] if isinstance(raw_index, (list, tuple, np.ndarray)) else raw_index)
             normalized_predictions.append((label_templates[index], annotation_definitions[index], confidences[index]))
         return normalized_predictions
+
+    def _infer_pose_keypoint_count_from_prediction_shape(
+        self,
+        predictions: np.ndarray,
+        expected_class_count: int,
+    ) -> int | None:
+        # Accept both [N, C] and [C, N] layouts and infer K from C = 4/5 + classes + 3*K.
+        candidate_counts: list[int] = []
+        for shape in (predictions.shape, (predictions.shape[1], predictions.shape[0])):
+            column_count = int(shape[1])
+            for base_columns in (4, 5):
+                remaining = column_count - base_columns - expected_class_count
+                if remaining > 0 and remaining % 3 == 0:
+                    candidate_counts.append(remaining // 3)
+        if not candidate_counts:
+            return None
+        unique_counts = sorted(set(candidate_counts))
+        if len(unique_counts) == 1:
+            return unique_counts[0]
+        return max(unique_counts)
 
     def _predict_yolo_segmentation_annotations(
         self,
@@ -1783,6 +2512,10 @@ class AppService:
             preview_points = preview_definition.get("points", []) if preview_definition else []
             if isinstance(preview_points, list) and preview_points:
                 counts.add(len(preview_points))
+                continue
+            preview_point_count = preview_definition.get("point_count") if preview_definition else None
+            if isinstance(preview_point_count, int) and preview_point_count > 0:
+                counts.add(preview_point_count)
         if len(counts) != 1:
             return None
         return next(iter(counts))
@@ -2023,8 +2756,8 @@ class AppService:
                 point_x, point_y = self._normalize_point_coordinates(raw_x, raw_y, image_width, image_height)
                 is_visible = raw_visibility >= confidence_threshold if 0.0 <= raw_visibility <= 1.0 else raw_visibility > 0.0
                 point_payload: dict[str, object] = {
-                    "x": point_x if is_visible else 0.0,
-                    "y": point_y if is_visible else 0.0,
+                    "x": point_x,
+                    "y": point_y,
                 }
                 if not is_visible:
                     point_payload["visibility"] = 0
@@ -2213,8 +2946,8 @@ class AppService:
                 point_x, point_y = self._normalize_point_coordinates(raw_x, raw_y, image_width, image_height)
                 is_visible = raw_visibility >= confidence_threshold if 0.0 <= raw_visibility <= 1.0 else raw_visibility > 0.0
                 point_payload: dict[str, object] = {
-                    "x": point_x if is_visible else 0.0,
-                    "y": point_y if is_visible else 0.0,
+                    "x": point_x,
+                    "y": point_y,
                 }
                 if not is_visible:
                     point_payload["visibility"] = 0
@@ -2282,7 +3015,46 @@ class AppService:
             predictions.append((label_template, {"type": label_template.label_type, "points": polygon_points}, 1.0))
         return predictions
 
+    MODEL_CACHE_SIZE = 2
+
+    def _get_cached_model(self, kind: str, model_path: str, runtime_preference: str, loader: Callable[[], object]):
+        """Return a loaded model, reusing it while the file on disk is unchanged.
+
+        Batch autolabeling used to load the model again for every image.
+        """
+        path = Path(model_path)
+        try:
+            stat = path.stat()
+            signature: tuple[int, int] | None = (int(stat.st_size), int(stat.st_mtime_ns))
+            resolved = os.path.normcase(str(path.resolve()))
+        except OSError:
+            return loader()
+        key = (kind, resolved, (runtime_preference or "auto").strip().casefold())
+        cached = self._model_cache.get(key)
+        if cached is not None and cached[0] == signature:
+            self._model_cache[key] = self._model_cache.pop(key)  # mark as most recently used
+            return cached[1]
+        loaded = loader()
+        self._model_cache[key] = (signature, loaded)
+        while len(self._model_cache) > self.MODEL_CACHE_SIZE:
+            self._model_cache.pop(next(iter(self._model_cache)))
+        return loaded
+
+    def clear_model_cache(self) -> None:
+        self._model_cache.clear()
+
+    def _load_onnx_net(self, model_path: str):
+        return self._get_cached_model("onnx", model_path, "onnx", lambda: cv2.dnn.readNetFromONNX(model_path))
+
     def _load_tensorflow_model(self, model_path: str, runtime_preference: str = "auto") -> tuple[str, object]:
+        return self._get_cached_model(
+            "tensorflow",
+            model_path,
+            runtime_preference,
+            lambda: self._load_tensorflow_model_uncached(model_path, runtime_preference),
+        )
+
+    def _load_tensorflow_model_uncached(self, model_path: str, runtime_preference: str = "auto") -> tuple[str, object]:
         if tf is None:
             raise ValueError("Obsluga modeli TensorFlow wymaga zainstalowanego pakietu tensorflow.")
 
@@ -2523,6 +3295,14 @@ class AppService:
         return np.allclose(flattened, np.round(flattened), atol=1e-4)
 
     def _load_pytorch_model(self, model_path: str, runtime_preference: str = "auto") -> tuple[str, object]:
+        return self._get_cached_model(
+            "pytorch",
+            model_path,
+            runtime_preference,
+            lambda: self._load_pytorch_model_uncached(model_path, runtime_preference),
+        )
+
+    def _load_pytorch_model_uncached(self, model_path: str, runtime_preference: str = "auto") -> tuple[str, object]:
         if torch is None:
             raise ValueError("Obsluga modeli .pt wymaga zainstalowanego pakietu torch.")
 
@@ -2607,14 +3387,15 @@ class AppService:
         confidence_threshold: float,
         iou_threshold: float,
     ):
-        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        # Ultralytics treats numpy sources as BGR (like cv2.imread), so pass the image
+        # unchanged; converting to RGB swapped the colour channels seen by the model.
+        # Device is left to Ultralytics (CUDA when available, otherwise CPU).
         results = model.predict(
-            source=image_rgb,
+            source=image,
             imgsz=max(input_width, input_height),
             conf=confidence_threshold,
             iou=iou_threshold,
             verbose=False,
-            device="cpu",
         )
         if not results:
             raise ValueError("Model Ultralytics nie zwrocil zadnych wynikow.")
@@ -2698,7 +3479,7 @@ class AppService:
                     point_confidence = float(point_confidences[index][point_index])
                 point_x, point_y = self._normalize_point_coordinates(float(raw_point[0]), float(raw_point[1]), image_width, image_height)
                 is_visible = True if point_confidence is None else point_confidence >= confidence_threshold
-                point_payload: dict[str, object] = {"x": point_x if is_visible else 0.0, "y": point_y if is_visible else 0.0}
+                point_payload: dict[str, object] = {"x": point_x, "y": point_y}
                 if not is_visible:
                     point_payload["visibility"] = 0
                 points.append(point_payload)
@@ -2925,18 +3706,25 @@ class AppService:
             for point in polygon_array
         ]
 
-    def merge_projects(self, source_project_id: int, target_project_id: int) -> None:
-        self.repository.merge_projects(source_project_id, target_project_id)
+    def merge_projects(
+        self,
+        source_project_id: int,
+        target_project_id: int,
+        merge_matching_labels: bool = True,
+    ) -> None:
+        self.repository.merge_projects(source_project_id, target_project_id, merge_matching_labels)
 
     def merge_tasks(self, source_task_id: int, target_task_id: int) -> None:
         self.repository.merge_tasks(source_task_id, target_task_id)
 
+    def split_task(self, task_id: int, part_count: int, delete_source: bool = False) -> list[int]:
+        return self.repository.split_task(task_id, part_count, delete_source)
+
     def _find_task(self, task_id: int):
-        for project in self.list_projects():
-            for task in self.repository.list_tasks(project.id):
-                if task.id == task_id:
-                    return task
-        raise ValueError("Nie znaleziono taska.")
+        task = self.repository.get_task(task_id)
+        if task is None:
+            raise ValueError("Nie znaleziono taska.")
+        return task
 
     def export_project(
         self,
@@ -2955,22 +3743,42 @@ class AppService:
         if not tasks:
             raise ValueError("Projekt nie ma taskow do eksportu.")
 
+        self._last_export_report = None
+        if not str(destination_folder or "").strip():
+            raise ValueError("Wybierz folder docelowy eksportu.")
         image_rows: list[dict] = []
-        for task in tasks:
+        missing_image_paths: list[str] = []
+        # Steps: collecting the images (first tenth), reading their sizes, writing the export.
+        writing_start = 0.5 if include_images else 0.9
+        for task_index, task in enumerate(tasks):
+            with progress.span(0.0, 0.1):
+                progress.report(task_index, len(tasks), status="Zbieranie obrazów projektu", details=task.name)
+            annotations_by_image = self.repository.list_annotations_for_task(task.id)
             for image in self.repository.list_images(task.id):
+                if not Path(image.file_path).is_file():
+                    # A missing file used to abort the export with an unhandled OSError
+                    # after the export folder had already been created.
+                    missing_image_paths.append(image.file_path)
+                    continue
                 image_rows.append(
                     {
                         "task_name": task.name,
                         "image": image,
-                        "annotations": self.repository.list_annotations(image.id),
+                        "annotations": annotations_by_image.get(image.id, []),
                     }
                 )
 
         if not image_rows:
+            if missing_image_paths:
+                raise ValueError(
+                    "Nie znaleziono plikow obrazow projektu na dysku. Przykladowa brakujaca sciezka:\n"
+                    f"{missing_image_paths[0]}"
+                )
             raise ValueError("Projekt nie ma obrazow do eksportu.")
 
         export_base = Path(destination_folder)
-        export_name = f"{project.name.replace(' ', '_')}_{self._slugify(export_format)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        safe_project_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", project.name.replace(" ", "_")).strip(" ._") or "projekt"
+        export_name = f"{safe_project_name}_{self._slugify(export_format)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         export_root = export_base / export_name
         suffix = 2
         while export_root.exists():
@@ -2995,6 +3803,8 @@ class AppService:
             split_name = split_names[index]
             image = item["image"]
             source_path = Path(image.file_path)
+            with progress.span(0.1, writing_start):
+                progress.report(index, len(image_rows), status="Odczyt rozmiarów obrazów", details=source_path.name)
             image_width, image_height = self._get_image_size(image.file_path)
             export_image_name = f"{index + 1:06d}_{self._slugify(item['task_name'])}_{source_path.name}"
 
@@ -3028,9 +3838,22 @@ class AppService:
         handler = export_handlers.get(export_format)
         if handler is None:
             raise ValueError("Nieznany format eksportu.")
-        handler(export_root, manifest, include_images)
+        # Every handler copies each image once through ``_copy_image_if_requested``, which advances the counter.
+        with progress.span(writing_start, 1.0), progress.counter(len(image_rows), status="Zapisywanie eksportu"):
+            handler(export_root, manifest, include_images)
+        progress.report(1, 1)
 
+        self._last_export_report = {
+            "exported_images": len(image_rows),
+            "skipped_missing_images": len(missing_image_paths),
+            "missing_image_examples": missing_image_paths[:5],
+        }
         return str(export_root)
+
+    def pop_last_export_report(self) -> dict[str, object] | None:
+        report = self._last_export_report
+        self._last_export_report = None
+        return report
 
     def save_session_state(self, session: SessionState) -> None:
         self.repository.save_session_state(session)
@@ -3039,11 +3862,12 @@ class AppService:
         return self.repository.load_session_state()
 
     def _find_label_template(self, label_template_id: int) -> LabelTemplate:
-        for project in self.list_projects():
-            for label in self.repository.list_label_templates(project.id):
-                if label.id == label_template_id:
-                    return label
-        raise ValueError("Nie znaleziono wybranej etykiety.")
+        # Direct lookup: the previous scan over list_projects() ran aggregate COUNT
+        # queries over the whole database for every stored annotation.
+        label = self.repository.get_label_template(int(label_template_id))
+        if label is None:
+            raise ValueError("Nie znaleziono wybranej etykiety.")
+        return label
 
     def _store_annotation(
         self,
@@ -3123,7 +3947,8 @@ class AppService:
         annotation_files = self._find_coco_like_annotation_files(dataset_root)
         items_by_path: dict[str, dict[str, object]] = {}
 
-        for annotation_file in annotation_files:
+        for file_index, annotation_file in enumerate(annotation_files):
+            progress.report(file_index, len(annotation_files), details=annotation_file.name)
             payload = json.loads(annotation_file.read_text(encoding="utf-8"))
             categories_by_id = {
                 int(category["id"]): str(category.get("name") or "")
@@ -3132,7 +3957,10 @@ class AppService:
             }
 
             images_by_id: dict[int, dict[str, object]] = {}
-            for image in payload.get("images", []):
+            payload_images = payload.get("images", [])
+            for image_index, image in enumerate(payload_images, start=1):
+                with progress.stage(file_index, len(annotation_files)):
+                    progress.report(image_index, len(payload_images))
                 if not isinstance(image, dict) or not isinstance(image.get("id"), int):
                     continue
                 image_path = self._try_resolve_import_image_path(
@@ -3303,7 +4131,8 @@ class AppService:
         allowed_label_names: set[str] | None = None,
     ) -> list[dict[str, object]]:
         items_by_path: dict[str, dict[str, object]] = {}
-        for annotation_file in annotation_files:
+        for file_index, annotation_file in enumerate(annotation_files):
+            progress.report(file_index, len(annotation_files), details=annotation_file.name)
             split_name = annotation_file.stem.split("_")[-1]
             payload = json.loads(annotation_file.read_text(encoding="utf-8"))
             categories = {
@@ -3316,7 +4145,9 @@ class AppService:
                 for image in payload.get("images", [])
                 if isinstance(image, dict) and isinstance(image.get("id"), int)
             }
-            for image in images.values():
+            for image_index, image in enumerate(images.values(), start=1):
+                with progress.stage(file_index, len(annotation_files)):
+                    progress.report(image_index, len(images))
                 image_path = self._try_resolve_import_image_path(
                     dataset_root,
                     None,
@@ -3367,7 +4198,8 @@ class AppService:
         if not xml_files:
             raise ValueError("W wybranym folderze nie znaleziono plikow Pascal VOC XML.")
         items: list[dict[str, object]] = []
-        for xml_file in xml_files:
+        for xml_index, xml_file in enumerate(xml_files, start=1):
+            progress.report(xml_index, len(xml_files), details=xml_file.name)
             tree = ET.parse(xml_file)
             root = tree.getroot()
             filename = root.findtext("filename")
@@ -3421,12 +4253,15 @@ class AppService:
             class_names_by_index = {index: name for index, name in enumerate(label_names)}
             items: list[dict[str, object]] = []
             found_split = False
-            for split_name in ("train", "valid", "test"):
+            for split_index, split_name in enumerate(("train", "valid", "test")):
                 split_path = dataset_root / f"{split_name}.txt"
                 if not split_path.exists():
                     continue
                 found_split = True
-                for line in split_path.read_text(encoding="utf-8").splitlines():
+                split_lines = split_path.read_text(encoding="utf-8").splitlines()
+                for line_index, line in enumerate(split_lines, start=1):
+                    with progress.stage(split_index, 3):
+                        progress.report(line_index, len(split_lines), details=split_path.name)
                     stripped_line = line.strip()
                     if not stripped_line:
                         continue
@@ -3465,10 +4300,12 @@ class AppService:
                 return items
 
         items = []
-        for label_name, label in sorted(
+        class_labels = sorted(
             ((name, entry) for name, entry in label_lookup.items() if name == entry.name),
             key=lambda item: item[0].casefold(),
-        ):
+        )
+        for class_index, (label_name, label) in enumerate(class_labels, start=1):
+            progress.report(class_index, len(class_labels), details=label_name)
             if label.label_type != "Klasyfikacja":
                 continue
             class_dir = dataset_root / self._slugify(label_name)
@@ -3505,7 +4342,8 @@ class AppService:
         if not split_entries:
             raise ValueError("W wybranym folderze nie znaleziono wpisow YOLO Pose do importu.")
         items: list[dict[str, object]] = []
-        for split_name, image_relative_path in split_entries:
+        for entry_index, (split_name, image_relative_path) in enumerate(split_entries, start=1):
+            progress.report(entry_index, len(split_entries))
             image_path = self._try_resolve_import_image_path(dataset_root, image_relative_path, None, None)
             if image_path is None:
                 continue
@@ -3697,11 +4535,24 @@ class AppService:
     def _get_expected_pose_keypoint_count(self, label: LabelTemplate, fallback_count: int) -> int:
         if label.label_type == "Point":
             return 1
+        declared_count = self._get_declared_skeleton_point_count(label)
+        if declared_count is not None:
+            return declared_count
+        return fallback_count
+
+    def _get_declared_skeleton_point_count(self, label: LabelTemplate) -> int | None:
+        if label.label_type != "Skeleton":
+            return None
         preview_definition = label.preview_definition if isinstance(label.preview_definition, dict) else None
-        preview_points = preview_definition.get("points", []) if preview_definition else []
+        if preview_definition is None:
+            return None
+        preview_points = preview_definition.get("points", [])
         if isinstance(preview_points, list) and preview_points:
             return len(preview_points)
-        return fallback_count
+        raw_count = preview_definition.get("point_count")
+        if isinstance(raw_count, int) and raw_count > 0:
+            return raw_count
+        return None
 
     def _parse_ultralytics_inline_names(self, raw_value: str) -> dict[int, str]:
         stripped_value = raw_value.strip()
@@ -3879,16 +4730,23 @@ class AppService:
         if label.label_type == "Klasyfikacja":
             return
 
-        template_definition = label.preview_definition
-        if template_definition is None:
-            return
+        template_definition = label.preview_definition if isinstance(label.preview_definition, dict) else None
         if annotation_definition is None:
+            if template_definition is None:
+                # Labels without a template (e.g. created by dataset import) historically
+                # accepted annotations without geometry; keep that behaviour.
+                return
             raise ValueError(
                 f"Brakuje geometrii dla etykiety '{label.name}'. "
                 + self._format_expected_received(f"geometria typu {label.label_type}", "brak")
             )
+        if not isinstance(annotation_definition, dict):
+            raise ValueError(
+                f"Nieprawidlowy format geometrii annotacji dla etykiety '{label.name}'. "
+                + self._format_expected_received("slownik z punktami", type(annotation_definition).__name__)
+            )
 
-        template_points = template_definition.get("points", [])
+        template_points = template_definition.get("points", []) if template_definition is not None else []
         annotation_points = annotation_definition.get("points", [])
         if not isinstance(template_points, list):
             raise ValueError(f"Szablon etykiety '{label.name}' ma nieprawidlowy format punktow.")
@@ -3902,9 +4760,32 @@ class AppService:
                 f"Typ geometrii annotacji nie zgadza sie z typem etykiety '{label.name}'. "
                 + self._format_expected_received(label.label_type, annotation_definition.get("type") or "brak")
             )
+        # Checked with and without a template: a NaN/inf or missing coordinate breaks
+        # rendering, export and keypoint validation later on.
+        for point_index, point in enumerate(annotation_points, start=1):
+            if not isinstance(point, dict) or "x" not in point or "y" not in point:
+                raise ValueError(
+                    f"Punkt {point_index} etykiety '{label.name}' nie ma wspolrzednych x/y."
+                )
+            try:
+                x_value = float(point["x"])
+                y_value = float(point["y"])
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Punkt {point_index} etykiety '{label.name}' ma nieliczbowe wspolrzedne."
+                ) from error
+            if not (math.isfinite(x_value) and math.isfinite(y_value)):
+                raise ValueError(
+                    f"Punkt {point_index} etykiety '{label.name}' ma nieskonczone lub puste (NaN) wspolrzedne."
+                )
 
         expected_count = len(template_points)
         received_count = len(annotation_points)
+        if label.label_type == "Skeleton":
+            expected_count = self._get_declared_skeleton_point_count(label) or expected_count
+            if expected_count == 0:
+                # No template: any non-empty skeleton is accepted.
+                expected_count = received_count if received_count > 0 else 1
         if label.label_type == "Point" and received_count != 1:
             raise ValueError(
                 f"Nieprawidlowa liczba punktow dla etykiety '{label.name}'. "
@@ -4435,10 +5316,10 @@ class AppService:
         return prepared_manifest
 
     def _copy_image_if_requested(self, source_image_path: str, target_path: Path, include_images: bool) -> None:
-        if not include_images:
-            return
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_image_path, target_path)
+        if include_images:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_image_path, target_path)
+        progress.advance(target_path.name)
 
     def _get_image_size(self, image_path: str) -> tuple[int, int]:
         if PILImage is None:

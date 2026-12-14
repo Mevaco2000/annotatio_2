@@ -7,5 +7,6 @@ database/session_prefill_smoke.sqlite
 projects/
 runs/
 verification_runs/
+model_trainings/
 *.pt
 database/annotatio.sqlite
